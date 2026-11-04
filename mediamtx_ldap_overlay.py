@@ -15,6 +15,7 @@ Patches the vanilla MediaMTX config editor Flask app to:
 import os
 import json
 import secrets
+import sys
 import time
 import urllib.request
 import urllib.error
@@ -103,7 +104,7 @@ def apply_ldap_overlay(app):
     # No /api/viewer/hlscred (hands out the hlsviewer password) and no /api/share-links
     # (lists every agency's link tokens); agency admins use /api/agency-admin/share-links
     VIEWER_ALLOWED = ('/viewer', '/agency-admin', '/api/viewer/streams', '/api/agency-admin/streams', '/api/agency-admin/visibility', '/api/agency-admin/kill', '/api/agency-admin/share-links', '/api/agency-admin/share-links/revoke', '/api/share-links/generate', '/api/theme/logo')
-    VIEWER_PREFIXES = ('/watch/', '/hls-proxy/', '/shared/', '/shared-hls/')
+    VIEWER_PREFIXES = ('/watch/', '/watch-whep/', '/hls-proxy/', '/shared/', '/shared-hls/')
 
     def _get_agency_attributes(username):
         try:
@@ -209,30 +210,33 @@ def apply_ldap_overlay(app):
             pass
         return {'domain': None, 'protocol': 'http'}
 
+    def _may_watch(stream):
+        """Watch access for the logged-in user (player page, HLS and WHEP alike): admins
+        everything; others only their own agency's streams, private ones only with
+        vid_private (agency admins always, for their own agency)."""
+        role = session.get('role')
+        if role == 'admin':
+            return True
+        if not _in_agency(stream, session.get('agency_abbreviation', '')):
+            return False
+        if _load_visibility().get(stream, 'public') != 'private':
+            return True
+        if role == 'agency_admin':
+            return True
+        return role == 'viewer' and 'vid_private' in set(session.get('ldap_groups') or [])
+
+    def _core(name, default=None):
+        # The editor runs as __main__ and imports this module at the end of its file,
+        # so its helpers (whep_negotiate, webrtc_available, ...) are there at request time.
+        return getattr(sys.modules.get('__main__'), name, default)
+
     # ── HLS proxy (routes HLS through Caddy/Flask so port 8888 isn't needed) ──
 
     @app.route('/hls-proxy/<path:subpath>')
     def hls_proxy(subpath):
-        parts = subpath.split("/"); stream_name = "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
-        agency_abbr = session.get("agency_abbreviation", "")
-        is_global_admin = session.get("role") == "admin"
-        if not is_global_admin:
-            if not _in_agency(subpath, agency_abbr):
-                return "Unauthorized", 403
-        vis = _load_visibility()
-        level = vis.get(stream_name, 'public')
-        if level == 'private':
-            role = session.get('role')
-            if role == 'agency_admin':
-                # The agency check above has already matched the stream to this agency
-                if not agency_abbr:
-                    return 'Unauthorized', 403
-            elif role not in ('viewer', 'admin'):
-                return 'Unauthorized', 403
-            if role == 'viewer':
-                user_groups = set(session.get('ldap_groups') or [])
-                if not (user_groups & {'vid_private'}):
-                    return 'Unauthorized', 403
+        # MediaMTX HLS URLs are <path>/<file>; the stream is everything before the file
+        if not _may_watch(subpath.rpartition('/')[0]):
+            return 'Unauthorized', 403
         try:
             data, ct = _hls_fetch(subpath)
             r = Response(data, content_type=ct)
@@ -263,89 +267,86 @@ def apply_ldap_overlay(app):
 
     @app.route('/watch/<path:stream_name>')
     def watch_stream_visibility(stream_name):
-        """Public streams: serve HLS player. Private streams: reject unless logged in with vid_private."""
-        agency_abbr = session.get("agency_abbreviation", "")
-        is_global_admin = session.get("role") == "admin"
-        if not is_global_admin:
-            if not _in_agency(stream_name, agency_abbr):
-                return Response(WATCH_PRIVATE_HTML, content_type="text/html", status=403)
-        vis = _load_visibility()
-        level = vis.get(stream_name, 'public')
-        if level == 'private':
-            role = session.get('role')
-            if role == 'admin':
-                pass
-            elif role == 'agency_admin' and agency_abbr:
-                pass  # the agency check above has already matched the stream to this agency
-            elif role == 'viewer':
-                user_groups = set(session.get('ldap_groups') or [])
-                if not (user_groups & {'vid_private'}):
-                    return Response(WATCH_PRIVATE_HTML, content_type='text/html', status=403)
-            else:
-                return Response(WATCH_PRIVATE_HTML, content_type='text/html', status=403)
-        return Response(_player_html(stream_name, f'/hls-proxy/{stream_name}/index.m3u8'), content_type='text/html')
+        """Player page for logged-in users: WebRTC first, HLS fallback (like share links)."""
+        if not _may_watch(stream_name):
+            return Response(WATCH_PRIVATE_HTML, content_type="text/html", status=403)
+        return Response(_player_html(stream_name), content_type='text/html')
 
-    def _player_html(stream_name, hls_url):
-        """HLS player page shared by /watch/ (login) and /view/ (no login)."""
-        title = html_escape(f'{stream_name} - Live')
-        # '<' escaped too, or a '</script>' in the stream name would end the script block
-        url_js = json.dumps(hls_url).replace('<', '\\u003c')
-        return f'''<!DOCTYPE html>
-<html><head><title>{title}</title>
-<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
-<style>*{{margin:0;padding:0}}body{{background:#000;overflow:hidden;font-family:sans-serif}}
-#v{{width:100vw;height:100vh;object-fit:contain}}
-#err{{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.95);
-z-index:100;justify-content:center;align-items:center;flex-direction:column;text-align:center;color:#fff}}
-#err h2{{font-size:1.4rem;margin-bottom:8px}}#err p{{color:#999;font-size:.9rem}}</style>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script></head><body>
-<video id="v" controls autoplay muted playsinline></video>
-<div id="err"><h2>Stream Offline</h2><p>Waiting for stream\u2026 auto-reconnecting.</p></div>
-<script>
-var video=document.getElementById("v"),err=document.getElementById("err"),url={url_js};
-function start(){{
-if(Hls.isSupported()){{var hls=new Hls({{enableWorker:true,lowLatencyMode:false,maxBufferLength:30,maxMaxBufferLength:60,liveSyncDurationCount:4,liveMaxLatencyDurationCount:7}});
-hls.loadSource(url);hls.attachMedia(video);
-hls.on(Hls.Events.MANIFEST_PARSED,function(){{err.style.display="none";video.play().catch(function(){{}});}});
-hls.on(Hls.Events.ERROR,function(ev,data){{if(data.fatal){{err.style.display="flex";setTimeout(function(){{hls.destroy();start();}},5000);}}}});
-}}else if(video.canPlayType("application/vnd.apple.mpegurl")){{video.src=url;video.addEventListener("loadedmetadata",function(){{video.play().catch(function(){{}});}});}}
-}}
-start();
-</script></body></html>'''
-
-    # ── Open browser links (no login): https://video.<domain>/view/<path> ──
-    # The pilot's Pilot 2 address rtmp://video.<domain>/<path> becomes /view/<path>.
-    # Public streams only; once an agency admin marks a stream private this link stops
-    # working and it takes a login or a share link. Caddy skips forward_auth for these.
-
-    _VIEW_FILE_EXT = ('.m3u8', '.mp4', '.m4s', '.ts', '.m4v', '.m4a')
-
-    def _view_allowed(stream):
-        parts = stream.split('/')
-        if not stream or any(p in ('', '.', '..') for p in parts):
-            return False
-        return _load_visibility().get(stream, 'public') != 'private'
-
-    @app.route('/view/<path:stream_name>')
-    def view_stream_public(stream_name):
-        stream_name = stream_name.rstrip('/')
-        if not _view_allowed(stream_name):
-            return Response(WATCH_PRIVATE_HTML, content_type='text/html', status=403)
-        return Response(_player_html(stream_name, f'/view-hls/{stream_name}/index.m3u8'), content_type='text/html')
-
-    @app.route('/view-hls/<path:subpath>')
-    def view_hls_public(subpath):
-        # MediaMTX HLS URLs are <path>/<file>; the stream is everything before the file
-        stream, _, fname = subpath.rpartition('/')
-        if not fname.endswith(_VIEW_FILE_EXT) or not _view_allowed(stream):
+    @app.route('/watch-whep/<path:stream_name>', methods=['POST'])
+    def watch_whep(stream_name):
+        """WHEP signalling for /watch/ with the agency/private checks. Core's /whep/ only
+        checks login, so viewers stay blocked from it."""
+        if not _may_watch(stream_name):
             return 'Unauthorized', 403
+        negotiate = _core('whep_negotiate')
+        if negotiate is None:
+            return 'WebRTC unavailable', 502
+        answer, err = negotiate(stream_name, request.get_data(as_text=True))
+        if err:
+            return Response(err, status=502, content_type='text/plain')
+        return Response(answer, content_type='application/sdp')
+
+    def _player_html(stream_name):
+        """WebRTC (WHEP) first, falling back to HLS unless frames actually arrive (MediaMTX
+        can accept an offer and then drop the session); HLS via core's vendored hls.js."""
         try:
-            data, ct = _hls_fetch(subpath)
-            r = Response(data, content_type=ct)
-            r.headers['Cache-Control'] = 'no-cache'
-            return r
-        except Exception as e:
-            return str(e)[:200], 502
+            use_whep = _core('webrtc_available')() and _core('load_playback_mode')() != 'hls'
+        except Exception:
+            use_whep = False
+        try:
+            tuning = _core('hls_player_tuning_js')() or '{}'
+        except Exception:
+            tuning = '{}'
+        # '<' escaped too, or a '</script>' in the stream name would end the script block
+        js = lambda v: json.dumps(v).replace('<', '\\u003c')
+        return (_PLAYER_HTML
+                .replace('__TITLE__', html_escape(f'{stream_name} - Live'))
+                .replace('__URL__', js(f'/hls-proxy/{stream_name}/index.m3u8'))
+                .replace('__WHEP__', js(f'/watch-whep/{stream_name}' if use_whep else ''))
+                .replace('__TUNING__', tuning))
+
+    _PLAYER_HTML = """<!DOCTYPE html>
+<html><head><title>__TITLE__</title>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<style>*{margin:0;padding:0}body{background:#000;overflow:hidden;font-family:sans-serif}
+#v{width:100vw;height:100vh;object-fit:contain}
+#err{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.95);
+z-index:100;justify-content:center;align-items:center;flex-direction:column;text-align:center;color:#fff}
+#err h2{font-size:1.4rem;margin-bottom:8px}#err p{color:#999;font-size:.9rem}</style>
+<script src="/shared/hls.min.js"></script></head><body>
+<video id="v" controls autoplay muted playsinline></video>
+<div id="err"><h2>Stream Offline</h2><p>Waiting for stream… auto-reconnecting.</p></div>
+<script>
+var video=document.getElementById("v"),err=document.getElementById("err"),url=__URL__,whep=__WHEP__,pc=null;
+function start(){
+if(window.Hls&&Hls.isSupported()){var hls=new Hls(__TUNING__);
+hls.loadSource(url);hls.attachMedia(video);
+hls.on(Hls.Events.MANIFEST_PARSED,function(){err.style.display="none";video.play().catch(function(){});});
+hls.on(Hls.Events.ERROR,function(ev,data){if(data.fatal){err.style.display="flex";setTimeout(function(){hls.destroy();start();},5000);}});
+}else if(video.canPlayType("application/vnd.apple.mpegurl")){video.src=url;video.addEventListener("loadedmetadata",function(){video.play().catch(function(){});});}
+}
+function startWebRTC(onFail){
+var done=false;
+function fail(){if(done)return;done=true;try{if(pc)pc.close();}catch(e){}pc=null;video.srcObject=null;onFail();}
+try{
+pc=new RTCPeerConnection({iceServers:[]});
+var ms=new MediaStream();
+pc.addTransceiver("video",{direction:"recvonly"});
+pc.addTransceiver("audio",{direction:"recvonly"});
+pc.ontrack=function(ev){
+if(ev.streams&&ev.streams[0]){if(video.srcObject!==ev.streams[0])video.srcObject=ev.streams[0];}else{ms.addTrack(ev.track);if(video.srcObject!==ms)video.srcObject=ms;}
+err.style.display="none";video.play().catch(function(){});};
+pc.onconnectionstatechange=function(){if(pc&&(pc.connectionState==="failed"||pc.connectionState==="closed"))fail();};
+setTimeout(function(){if(done)return;if(!video.videoWidth)fail();else done=true;},12000);
+pc.createOffer().then(function(o){return pc.setLocalDescription(o).then(function(){return o;});})
+.then(function(o){return fetch(whep,{method:"POST",headers:{"Content-Type":"application/sdp"},body:o.sdp});})
+.then(function(r){if(!r.ok)throw new Error("WHEP HTTP "+r.status);return r.text();})
+.then(function(a){return pc.setRemoteDescription({type:"answer",sdp:a});})
+.catch(function(){fail();});
+}catch(e){fail();}
+}
+if(whep){startWebRTC(start);}else{start();}
+</script></body></html>"""
 
     # Share links (/shared/<token>, /shared-hls/, /api/share-links*) are provided by core; overlay only allows paths for viewers.
 

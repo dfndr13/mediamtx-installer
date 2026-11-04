@@ -84,7 +84,7 @@ The Docker installer detects CloudTAK automatically and offers **coexistence mod
 
 > **Note:** The API is always mapped to host port `9898` (remapped from container-internal `9997`). This is compatible with infra-TAK's MediaMTX web editor, which expects the API on port `9898`.
 
-> **Keep HLS on loopback.** Publish HLS as `127.0.0.1:8980:8888`, not `8980:8888`. Browsers never need MediaMTX's own HLS port: the web editor serves HLS at `/hls-proxy/` (logged-in users), `/shared-hls/` (share links) and `/view-hls/` (open links), and adds the HLS secret itself. Docker's port publishing bypasses ufw, so any port published on `0.0.0.0` is reachable from the internet whatever ufw says.
+> **Keep HLS on loopback.** Publish HLS as `127.0.0.1:8980:8888`, not `8980:8888`. Browsers never need MediaMTX's own HLS port: the web editor serves HLS at `/hls-proxy/` (logged-in users) and `/shared-hls/` (share links), and adds the HLS secret itself. Docker's port publishing bypasses ufw, so any port published on `0.0.0.0` is reachable from the internet whatever ufw says.
 
 ### Security: API Port is Always Loopback-Only
 
@@ -273,7 +273,7 @@ The LDAP overlay (`mediamtx_ldap_overlay.py`) patches the MediaMTX web editor to
 - **Stream Access page** (`/stream-access`) - vid_admin manages users' viewer groups in Authentik
 - **No-access page** - logged-in users without a `vid_*` group (or non-admins without an agency) get a page telling them to contact their agency administrator
 - **Share links** - no-login token links that expire, with agency and private-stream checks; agency admins can list and revoke their agency's links
-- **Open browser links** (`/view/<path>`) - no-login playback of *public* streams, for links sent out from a drone app
+- **Watch for every role** - `/watch/<path>` plays over WebRTC first (signalling at `/watch-whep/<path>`, with the same agency and private checks), then falls back to HLS via the vendored hls.js
 
 ### The four groups
 
@@ -297,7 +297,7 @@ One server hosts video for several independent public safety agencies, such as p
 
 So by default, users see only their own agency's streams. Sharing across agencies is a deliberate act, done with a share link. The platform never does it on its own.
 
-- **Gating follows the stream path.** The first part of the path says which agency owns the stream (`MPD` in `MPD/patrol_1`, Mayberry Police Department, example only). A new stream is filtered correctly the moment it's published, with no per-stream setup.
+- **Gating follows the stream path.** The first part of the path says which agency owns the stream (`AGA` in `AGA/patrol_1`, Agency A, example only). A new stream is filtered correctly the moment it's published, with no per-stream setup.
 - **The agency comes from the user's `agency_abbreviation` attribute.** TAK Portal sets it when a user is onboarded, so agency membership is managed in one place and the video system never keeps its own list.
 
 #### Role Definitions
@@ -316,13 +316,13 @@ An agency admin marks each of their own streams public or private, so the decisi
 ### Why it's designed this way
 
 - **The old suffix approach is gone.** Earlier versions detected agency admins by TAK Portal groups ending in `-AgencyAdmin`. The overlay now checks only `vid_agency_admin`.
-- **Visibility belongs to the stream, not the group.** Each stream is public or private, stored in `stream_visibility.json` in the web editor directory. Streams that aren't listed are public. Agency admins set visibility for their own agency's streams on `/agency-admin`. vid_admin can set it for any stream, but no page has a control for that yet. From a logged-in admin session, `POST /api/stream-visibility` with `{"stream": "MPD/patrol_1", "level": "private"}`, or edit the file directly (it's read on every request):
+- **Visibility belongs to the stream, not the group.** Each stream is public or private, stored in `stream_visibility.json` in the web editor directory. Streams that aren't listed are public. Agency admins set visibility for their own agency's streams on `/agency-admin`. vid_admin can set it for any stream, but no page has a control for that yet. From a logged-in admin session, `POST /api/stream-visibility` with `{"stream": "AGA/patrol_1", "level": "private"}`, or edit the file directly (it's read on every request):
   ```json
   {
-    "MPD/patrol_1": "private"
+    "AGA/patrol_1": "private"
   }
   ```
-  (`MPD` = Mayberry Police Department, example only.)
+  (`AGA` = Agency A, example only.)
 
 ### How it works, from request to page
 
@@ -330,18 +330,18 @@ An agency admin marks each of their own streams public or private, so the decisi
 2. Authentik answers with `X-Authentik-Username` and `X-Authentik-Groups`, with group names separated by `|`. Caddy copies both onto the request it proxies to the web editor on `127.0.0.1:5100`.
 3. On every request the overlay splits the groups on `|`, maps them to a role and stores the role in the session. On a user's first request, it also looks the user up in the Authentik API and caches `agency_name` and `agency_abbreviation` in the session. A change to those attributes takes effect when the user starts a new web editor session.
 4. If the user is in none of the `vid_*` groups, or isn't an admin and has no `agency_abbreviation`, every page returns the no-access page (HTTP 403). Otherwise, viewers and agency admins can reach only their own pages and APIs. Anything else redirects to `/viewer` or `/agency-admin`. Admins aren't restricted.
-5. Stream lists and playback are filtered by agency. The first part of the stream path (`MPD` in `MPD/patrol_1`) is compared with the user's `agency_abbreviation`, ignoring case. Private streams are then hidden from viewers without `vid_private`. Agency admins see their own agency's private streams. A non-admin with no agency sees nothing (earlier versions skipped the filter and showed every agency's streams).
+5. Stream lists and playback are filtered by agency. The first part of the stream path (`AGA` in `AGA/patrol_1`) is compared with the user's `agency_abbreviation`, ignoring case. Private streams are then hidden from viewers without `vid_private`. Agency admins see their own agency's private streams. A non-admin with no agency sees nothing (earlier versions skipped the filter and showed every agency's streams).
 
 ### Setup
 
 1. In Authentik, go to **Directory → Groups** and create `vid_admin`, `vid_agency_admin`, `vid_private` and `vid_public`. Leave **Parent** empty and **Is superuser** off.
 2. Check that each user has `agency_name` and `agency_abbreviation` attributes. TAK Portal sets these. Otherwise, set them by hand in the user's **Attributes**:
    ```yaml
-   agency_name: Mayberry Police Department   # example only
-   agency_abbreviation: MPD
+   agency_name: Agency A   # example only
+   agency_abbreviation: AGA
    ```
 3. Assign users to groups, for example per agency from your user-management tool (TAK Portal agency templates work, since the `vid_*` groups are visible there; a template saved with "overwrite groups" removes any `vid_*` group it doesn't list). Assign `vid_admin` and `vid_agency_admin` in Authentik directly. The Stream Access page only toggles `vid_private`, `vid_public` and `authentik Admins`. Its Admin toggle adds the user to `authentik Admins`, which also gives them admin rights in Authentik itself.
-4. Name streams `AGENCY/streamname` using the agency abbreviation, for example `MPD/patrol_1` (example only). Don't add a `live/` prefix, and use underscores instead of hyphens. Streams whose first path segment isn't an agency abbreviation don't show up for agency users.
+4. Name streams `AGENCY/streamname` using the agency abbreviation, for example `AGA/patrol_1` (example only). Don't add a `live/` prefix, and use underscores instead of hyphens. Streams whose first path segment isn't an agency abbreviation don't show up for agency users.
 
 ### Pages
 
@@ -351,7 +351,6 @@ An agency admin marks each of their own streams public or private, so the decisi
 | vid_agency_admin | `/agency-admin` |
 | vid_private / vid_public | `/viewer` |
 | anyone with a share link | `/shared/<token>` |
-| anyone, public streams only | `/view/<stream path>` |
 
 ### Share links
 
@@ -360,16 +359,6 @@ An agency admin marks each of their own streams public or private, so the decisi
 - Viewers and agency admins can only share their own agency's streams, and `vid_public` members can't share private streams.
 - Only admins can list every link. Agency admins see and revoke their own agency's links on `/agency-admin`.
 - `/api/viewer/hlscred` (which returned the `hlsviewer` password) is no longer allowed for viewers; block it at the proxy as well (see below).
-
-### Open browser links (`/view/`)
-
-For streams pushed from apps that only take one RTMP URL (for example DJI Pilot 2), the matching browser link is the same path under `/view/`:
-
-```
-rtmp://video.<your-domain>/MPD/patrol_1   ->   https://video.<your-domain>/view/MPD/patrol_1
-```
-
-(`MPD` = Mayberry Police Department, example only.) It plays without a login, but only while the stream is **public**: marking it private turns the link off. `/view-hls/` serves only HLS playlists and media segments, and rejects `.`/`..` path tricks.
 
 ### Caddy + Authentik wiring
 
@@ -384,16 +373,6 @@ video.<your-domain> {
 
         # Never hand out the hlsviewer password
         respond /api/viewer/hlscred 404
-
-        # Open links for public streams skip Authentik; the web editor refuses private ones.
-        # Strip client-sent X-Authentik-* headers: the web editor trusts them.
-        @view path /view/* /view-hls/*
-        handle @view {
-            request_header -X-Authentik-Username
-            request_header -X-Authentik-Groups
-            request_header -X-Authentik-Email
-            reverse_proxy http://127.0.0.1:5100
-        }
 
         # Share links carry their own token, so they skip Authentik
         @shared path /shared/* /shared-hls/*
@@ -416,7 +395,7 @@ video.<your-domain> {
 }
 ```
 
-- `forward_auth` guards everything except the outpost endpoints, the logout redirect, share links and open links. Share links (`/shared/*`, `/shared-hls/*`) skip Authentik because the web editor checks each link's token; open links (`/view/*`, `/view-hls/*`) skip it because the web editor serves only public streams there.
+- `forward_auth` guards everything except the outpost endpoints, the logout redirect, and share links. Share links (`/shared/*`, `/shared-hls/*`) skip Authentik because the web editor checks each link's token.
 - The web editor trusts the `X-Authentik-*` headers it receives, so port `5100` must be reachable only through Caddy. The wrapper binds it to `127.0.0.1` (step 3), and the routes that skip `forward_auth` strip those headers.
 - Don't route anything else straight to MediaMTX. In particular, no `/live/*`-style route that adds the HLS secret: that serves every stream to anyone, with no login and no agency check.
 - ⚠️ **`/hls-proxy/*` must never be publicly exposed.** It's a web editor route that fetches HLS from MediaMTX on the user's behalf, using the server's HLS secret. Never add a Caddy route that lets it bypass `forward_auth`.
@@ -439,7 +418,6 @@ Generate one with `openssl rand -hex 32`. If the two don't match, or the variabl
 ### Known issues
 
 - **vid_admin has no visibility control in the UI.** Use the API or edit `stream_visibility.json`, as described above.
-- **Open `/view/` links work for anyone who knows the stream path** while the stream is public. Mark sensitive streams private, and send share links rather than `/view/` links when the audience should be limited.
 - **Agency abbreviations aren't guaranteed to be unique.** `agency_name` is the unique key, but filtering uses `agency_abbreviation`, so two agencies that share an abbreviation see each other's streams.
 
 ---
@@ -675,7 +653,7 @@ Requests from the host to a published port reach the container from the Docker b
 By default anyone who can reach the RTSP/RTMP/SRT ports can publish to any path, and `overridePublisher: yes` lets a newcomer take over a path that's already live. Two changes help without putting passwords in `mediamtx.yml` or changing pilots' URLs:
 
 - **Block takeovers:** `pathDefaults: overridePublisher: no`. A second publisher to a live path is refused. After a network drop, a device may have to wait until its old session times out.
-- **Check publishes with your own endpoint:** set `authMethod: http` and point `authHTTPAddress` at a small local service that answers 2xx to allow and anything else to refuse. For example, it allows `publish` only when the first path segment is a known agency (`MPD/drone1`), and allows `api`/`metrics`/`pprof` only from the addresses you'd have listed in `ips`.
+- **Check publishes with your own endpoint:** set `authMethod: http` and point `authHTTPAddress` at a small local service that answers 2xx to allow and anything else to refuse. For example, it allows `publish` only when the first path segment is a known agency (`AGA/drone1`), and allows `api`/`metrics`/`pprof` only from the addresses you'd have listed in `ips`.
 
 ```yaml
 authMethod: http
