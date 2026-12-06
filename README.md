@@ -551,7 +551,7 @@ What this means in practice:
 - ✅ Firewall configuration (UFW)
 - ✅ systemd service with auto-start
 
-### 🎨 Web Configuration Editor (v2.1.12)
+### 🎨 Web Configuration Editor (v2.1.24)
 - ✅ **HLS Tuning page** — Segment count, duration, variant, always remux, write queue
 - ✅ **HLS presets** — One-click LAN, Internet, and Satellite (KU/KA) profiles
 - ✅ **MPEG-TS demux toggle** — Enable/disable from the UI
@@ -598,7 +598,7 @@ mediamtx-installer/
 │   └── Ubuntu_22.04_Install_MediaMTX_Caddy.sh    # SSL/Let's Encrypt setup
 ├── config-editor/
 │   ├── Install_MediaMTX_Config_Editor.sh          # Web editor installer
-│   └── mediamtx_config_editor.py                  # Web editor application (v2.1.12, deployed/patched copy)
+│   └── mediamtx_config_editor.py                  # Web editor application (v2.1.24, deployed/patched copy)
 ├── scripts/
 │   └── ku-band-simulator/                         # Ku-band link simulator
 ├── mediamtx_ldap_overlay.py                       # Authentik overlay (vid_* roles, agency filtering)
@@ -737,6 +737,6 @@ MIT License - See [LICENSE](LICENSE) file for details.
 
 **Fork maintained by:** dfndr13
 **Upstream:** takwerx/mediamtx-installer
-**Web Editor:** v2.1.12 (`config-editor/` holds the deployed, patched copy)
+**Web Editor:** v2.1.24 (`config-editor/` holds the deployed, patched copy)
 **Compatible with:** MediaMTX v1.18.1+ (needs `hlsCDNSecret`; tested with v1.21.2)
 **Tested on:** Ubuntu 22.04 LTS

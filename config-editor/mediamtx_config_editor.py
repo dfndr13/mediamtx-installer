@@ -6,14 +6,20 @@ https://github.com/takwerx/mediamtx-installer
 """
 
 from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, send_file, Response
+from werkzeug.utils import secure_filename
 from functools import wraps
+from werkzeug.security import generate_password_hash, check_password_hash
 from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 import os
+import glob
 import subprocess
 import time
 from datetime import datetime, timedelta
 import secrets
+import hmac
+import threading
+import ipaddress
 import json
 import re
 import socket
@@ -34,7 +40,7 @@ def add_no_cache_headers(response):
     return response
 
 # Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.12"
+CURRENT_VERSION = "v2.1.24"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -101,6 +107,164 @@ def set_dev_baseline(h):
     except OSError:
         pass
 
+# --- GitHub "latest release" lookups (ops #1214) -----------------------------
+# GitHub lets an unauthenticated address make 60 API calls an hour. A shared
+# address (an office, a test lab, a customer's NAT) runs out, and the Version
+# Management tab then showed "HTTP Error 403: rate limit exceeded" and the update
+# buttons stopped working. So: (1) an answer is reused for 10 minutes, (2) the
+# last good answer is kept on disk, (3) when the API refuses, the newest tag is
+# read from the github.com "latest" redirect, which has no API limit, and (4) a
+# plain sentence replaces the raw error.
+RELEASE_CACHE_FILE = '/opt/mediamtx-webeditor/github_release_cache.json'
+RELEASE_FRESH_SECONDS = 600
+_GH_BLOCKED_UNTIL = 0.0   # epoch seconds; the API is skipped until then
+_gh_lock = threading.Lock()
+_gh_mem_cache = {}
+
+
+class GitHubLookupError(Exception):
+    """No release answer from GitHub (API, github.com or cache). str() is user-safe."""
+
+
+def _gh_cache_get(repo):
+    with _gh_lock:
+        if repo in _gh_mem_cache:
+            return _gh_mem_cache[repo]
+    try:
+        with open(RELEASE_CACHE_FILE, 'r') as f:
+            entry = (json.load(f) or {}).get(repo)
+        if isinstance(entry, dict) and isinstance(entry.get('release'), dict):
+            with _gh_lock:
+                _gh_mem_cache[repo] = entry
+            return entry
+    except Exception:
+        pass
+    return None
+
+
+def _gh_cache_put(repo, release):
+    entry = {'fetched_at': time.time(), 'release': release}
+    with _gh_lock:
+        _gh_mem_cache[repo] = entry
+    try:
+        try:
+            with open(RELEASE_CACHE_FILE, 'r') as f:
+                allc = json.load(f) or {}
+        except Exception:
+            allc = {}
+        allc[repo] = entry
+        os.makedirs(os.path.dirname(RELEASE_CACHE_FILE), exist_ok=True)
+        tmp = RELEASE_CACHE_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(allc, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, RELEASE_CACHE_FILE)
+    except Exception:
+        pass   # the in-memory copy still works; a read-only folder must not break the check
+
+
+def _iso_utc(epoch):
+    from datetime import timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _gh_latest_tag_from_redirect(repo, ctx):
+    """Newest release tag from github.com/<repo>/releases/latest (a redirect, no API limit)."""
+    import urllib.request
+    from urllib.parse import unquote
+    req = urllib.request.Request(f'https://github.com/{repo}/releases/latest', method='HEAD',
+                                 headers={'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION})
+    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+        final = resp.geturl()
+    m = re.search(r'/releases/tag/([^/?#]+)$', final or '')
+    if not m:
+        raise ValueError('github.com did not name a newest release')
+    return unquote(m.group(1))
+
+
+def github_latest_release(repo, ctx, asset_names=None, fresh_seconds=RELEASE_FRESH_SECONDS):
+    """Return (release, info) for the newest release of `repo`.
+
+    release is shaped like the GitHub API answer (tag_name, body, published_at,
+    html_url, assets). info = {'checked_at': ISO UTC, 'stale': bool, 'notice': str}.
+    `asset_names(tag)` lists the files to name when only the tag is known.
+    Raises GitHubLookupError (a user-safe sentence) when nothing answers.
+    """
+    import urllib.request
+    import urllib.error
+    global _GH_BLOCKED_UNTIL
+    now = time.time()
+    cached = _gh_cache_get(repo)
+    if cached and 0 <= now - cached['fetched_at'] < fresh_seconds:
+        return cached['release'], {'checked_at': _iso_utc(cached['fetched_at']), 'stale': False, 'notice': ''}
+
+    limited = now < _GH_BLOCKED_UNTIL
+    reset_at = _GH_BLOCKED_UNTIL if limited else 0.0
+    api_error = ''
+    if not limited:
+        req = urllib.request.Request(f'https://api.github.com/repos/{repo}/releases/latest', headers={
+            'Accept': 'application/vnd.github.v3+json',
+            'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as response:
+                data = json.loads(response.read().decode())
+            _gh_cache_put(repo, data)
+            return data, {'checked_at': _iso_utc(time.time()), 'stale': False, 'notice': ''}
+        except urllib.error.HTTPError as e:
+            hdrs = e.headers or {}
+            remaining = hdrs.get('X-RateLimit-Remaining')
+            retry_after = hdrs.get('Retry-After')
+            if e.code in (403, 429) and (e.code == 429 or remaining == '0' or retry_after):
+                limited = True
+                try:
+                    reset_at = float(hdrs.get('X-RateLimit-Reset') or 0)
+                except ValueError:
+                    reset_at = 0.0
+                if not reset_at and retry_after:
+                    try:
+                        reset_at = now + float(retry_after)
+                    except ValueError:
+                        reset_at = 0.0
+                if not reset_at:
+                    reset_at = now + 900
+                reset_at = min(max(reset_at, now + 60), now + 3600)
+                _GH_BLOCKED_UNTIL = reset_at
+            api_error = f'HTTP {e.code}'
+        except Exception as e:
+            api_error = str(e) or e.__class__.__name__
+
+    why = ("GitHub is limiting version checks from this server's internet address."
+           if limited else "GitHub's API did not answer.")
+    try:
+        tag = _gh_latest_tag_from_redirect(repo, ctx)
+        old = (cached or {}).get('release') or {}
+        same = old.get('tag_name') == tag
+        release = {
+            'tag_name': tag,
+            'body': old.get('body', '') if same else '',
+            'published_at': old.get('published_at', '') if same else '',
+            'html_url': f'https://github.com/{repo}/releases/tag/{tag}',
+            'assets': [{'name': n, 'browser_download_url': f'https://github.com/{repo}/releases/download/{tag}/{n}'}
+                       for n in (asset_names(tag) if asset_names else [])],
+        }
+        return release, {'checked_at': _iso_utc(time.time()), 'stale': False,
+                         'notice': why + ' The newest version was read from github.com instead.'}
+    except Exception as e:
+        redirect_error = str(e) or e.__class__.__name__
+
+    if cached:
+        return cached['release'], {'checked_at': _iso_utc(cached['fetched_at']), 'stale': True,
+                                   'notice': why + ' Showing the last answer GitHub gave.'}
+    if limited:
+        mins = max(1, int((reset_at - time.time()) / 60) + 1) if reset_at else 15
+        raise GitHubLookupError(why + f' Try again in about {mins} minute{"s" if mins != 1 else ""}.')
+    # The technical reason (refused connection, timeout, ...) goes to the editor log, not to the page.
+    print(f"WARNING: version check could not reach GitHub for {repo}: "
+          f"api: {api_error or 'no error text'}; github.com: {redirect_error}", flush=True)
+    raise GitHubLookupError('Could not reach GitHub. Try again in a few minutes.')
+
+
 LDAP_OVERLAY_ACTIVE = os.path.exists('/opt/mediamtx-webeditor/mediamtx_ldap_overlay.py')
 if LDAP_OVERLAY_ACTIVE:
     print("INFO: LDAP overlay detected — skipping conflicting route registration", flush=True)
@@ -110,9 +274,303 @@ yaml = YAML()
 yaml.preserve_quotes = True
 yaml.default_flow_style = False
 
+# --- Settings file (ops #1501) -------------------------------------------------------------
+# Four settings live in /etc/mediamtxmanager/config, a file no update or installer run replaces:
+#   WEB_IP            the address the web editor listens on (default: every address)
+#   WEB_PORT          the port it listens on (default 5000)
+#   CONFIG_FILE       the MediaMTX configuration file it edits
+#   BACKUP_DIRECTORY  where it keeps copies of that file
+# Before this, they were fixed lines in this file, and a customer who edited them by hand lost the
+# edit at the next update. Nothing here changes what a box does: with no file, or no value, the
+# defaults below apply, and the first start after an update copies a hand edit from the previous
+# editor file into the settings file (see settings_from_previous_editor).
+#
+# infra-TAK finds this editor's listen line, its port and its start-up markers by TEXT and rewrites
+# them (the port in the listen line, the listen host, the MediaMTX API port, the markers it adds). So
+# none of those strings may be written anywhere else in this file; tests/test_settings_file_ops1501.py
+# counts them. That is why the infra-TAK marker for a patched port is built in two pieces below.
+SETTINGS_FILE = '/etc/mediamtxmanager/config'
+SETTINGS_KEYS = ('WEB_IP', 'WEB_PORT', 'CONFIG_FILE', 'BACKUP_DIRECTORY')
+DEFAULT_WEB_IP = '0.0.0.0'
+DEFAULT_WEB_PORT = 5000
+DEFAULT_CONFIG_FILE = os.environ.get('MEDIAMTX_CONFIG', '/opt/mediamtx/config/mediamtx.yml')
+DEFAULT_BACKUP_DIR = os.environ.get('BACKUP_DIR', '/opt/mediamtx/backups')
+EDITOR_LIVE_FILE = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'
+# An editor file that already reads the settings file contains this text.
+SETTINGS_SUPPORT_MARK = '/etc/mediamtxmanager/config'
+# infra-TAK takes the port from its unit instead of the listen line; a line it has patched holds this.
+INFRA_PORT_FROM_UNIT = 'os.environ' + '.get("PO' + 'RT"'
+
+
+def parse_settings_text(text):
+    """NAME=value lines of the settings file -> ({name: value}, [problem sentences]).
+
+    Blank lines and lines that start with # are ignored. A value may be in quotes. The last line
+    for a name wins. A name this editor does not know is reported and ignored.
+    """
+    values, problems = {}, []
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        name, sep, value = line.partition('=')
+        name, value = name.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if not sep or name not in SETTINGS_KEYS:
+            problems.append(f'line {number} ("{line[:40]}") is not a setting this editor knows. It is ignored.')
+            continue
+        if value:
+            values[name] = value
+    return values, problems
+
+
+def validate_settings(values):
+    """Raw values -> ({name: value this editor can use}, [problem sentences]).
+
+    A bad WEB_IP makes the editor listen on this server only (127.0.0.1): never on every address.
+    A bad WEB_PORT, CONFIG_FILE or BACKUP_DIRECTORY is ignored, so the default applies.
+    """
+    good, problems = {}, []
+    ip = values.get('WEB_IP')
+    if ip == 'localhost':
+        ip = '127.0.0.1'
+    if ip is not None:
+        try:
+            good['WEB_IP'] = str(ipaddress.ip_address(ip))
+        except ValueError:
+            good['WEB_IP'] = '127.0.0.1'
+            problems.append(f'WEB_IP "{ip}" is not an IP address. The web editor listens on 127.0.0.1 '
+                            '(this server only) until it is fixed.')
+    port = values.get('WEB_PORT')
+    if port is not None:
+        if port.isdigit() and 1 <= int(port) <= 65535:
+            good['WEB_PORT'] = str(int(port))
+        else:
+            problems.append(f'WEB_PORT "{port}" is not a port number (1 to 65535). The default, '
+                            f'{DEFAULT_WEB_PORT}, is used.')
+    for name in ('CONFIG_FILE', 'BACKUP_DIRECTORY'):
+        path = values.get(name)
+        if path is None:
+            continue
+        if path.startswith('/') and not any(c in path for c in '\x00\r\n'):
+            good[name] = path
+        else:
+            problems.append(f'{name} "{path[:60]}" is not a full path (it must start with /). The default is used.')
+    return good, problems
+
+
+def read_settings(path=None):
+    """The settings file -> ({name: value}, [problem sentences]). A missing file is not a problem.
+
+    A file that is there but cannot be read leaves the editor on 127.0.0.1: when the address cannot be
+    known, it is not opened to every address.
+    """
+    path = path or SETTINGS_FILE
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            text = f.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return {}, []
+    except (OSError, UnicodeDecodeError) as e:
+        return {'WEB_IP': '127.0.0.1'}, [f'{path} could not be read ({e.__class__.__name__}). The web editor '
+                                         'listens on 127.0.0.1 (this server only) until that is fixed.']
+    values, problems = parse_settings_text(text)
+    good, more = validate_settings(values)
+    return good, problems + more
+
+
+def carry_settings_into_old_build(text, settings):
+    """Text of an editor file that does not read the settings file -> (new text, carried, left).
+
+    For each setting this box has, the matching fixed line of that file is changed, but only when the
+    line still holds the standard value (a hand-edited line is the customer's own and stays).
+    `carried` and `left` list setting names: changed, and not changed because its line is not standard.
+    """
+    spans, carried, left = [], [], []
+
+    def want(name, value, match, group, standard, settable=True):
+        if not value or (match and match.group(group) == value):
+            return
+        if match and settable and match.group(group) == standard:
+            spans.append((match.start(group), match.end(group), value))
+            carried.append(name)
+        elif not match or match.group(group) != value:
+            left.append(name)
+
+    run = _RUN_LINE_RE.search(text)
+    if INFRA_PORT_FROM_UNIT in text:
+        run = None      # infra-TAK's patched line: its address comes from infra-TAK, not from this file
+    want('WEB_IP', settings.get('WEB_IP'), run, 2, DEFAULT_WEB_IP)
+    want('WEB_PORT', settings.get('WEB_PORT'), run, 3, str(DEFAULT_WEB_PORT))
+    want('CONFIG_FILE', settings.get('CONFIG_FILE'), _CONFIG_LINE_RE.search(text), 2, DEFAULT_CONFIG_FILE)
+    want('BACKUP_DIRECTORY', settings.get('BACKUP_DIRECTORY'), _BACKUP_LINE_RE.search(text), 2, DEFAULT_BACKUP_DIR)
+    for start, end, value in sorted(spans, reverse=True):
+        text = text[:start] + value + text[end:]
+    return text, carried, left
+
+
+_RUN_LINE_RE = re.compile(r"^[ \t]*app\.run\(\s*host\s*=\s*(['\"])([^'\"\n]*)\1\s*,\s*port\s*=\s*(\d+)\s*[,)]", re.M)
+_CONFIG_LINE_RE = re.compile(r"^CONFIG_FILE[ \t]*=[ \t]*(['\"])([^'\"\n]+)\1[ \t]*(?:#.*)?$", re.M)
+_BACKUP_LINE_RE = re.compile(r"^BACKUP_DIR[ \t]*=[ \t]*(['\"])([^'\"\n]+)\1[ \t]*(?:#.*)?$", re.M)
+
+
+def infra_tak_unit():
+    """True when this process was started by an infra-TAK unit: infra-TAK gives its editors the address of
+    MediaMTX's API in the environment, and a standalone install never does."""
+    return bool(os.environ.get('MEDIAMTX_API_URL'))
+
+
+def settings_from_previous_editor(text, managed=False):
+    """Hand edits in the text of an earlier editor file -> {name: value} for the settings file.
+
+    Only values that differ from the defaults are returned, so a box nobody edited gets no settings.
+    A file that already reads the settings file has nothing to give. On an infra-TAK box (`managed`,
+    see infra_tak_unit) the address and port are infra-TAK's to set, so only the two paths are read.
+    """
+    found = {}
+    if SETTINGS_SUPPORT_MARK in text:
+        return found
+    m = _CONFIG_LINE_RE.search(text)
+    if m and m.group(2) != DEFAULT_CONFIG_FILE:
+        found['CONFIG_FILE'] = m.group(2)
+    m = _BACKUP_LINE_RE.search(text)
+    if m and m.group(2) != DEFAULT_BACKUP_DIR:
+        found['BACKUP_DIRECTORY'] = m.group(2)
+    if not managed and INFRA_PORT_FROM_UNIT not in text:
+        m = _RUN_LINE_RE.search(text)
+        if m:
+            if m.group(2) != DEFAULT_WEB_IP:
+                found['WEB_IP'] = m.group(2)
+            if int(m.group(3)) != DEFAULT_WEB_PORT:
+                found['WEB_PORT'] = m.group(3)
+    return found
+
+
+SETTINGS_TEMPLATE = """# MediaMTX web editor settings.
+# The web editor reads this file each time it starts. Updates and the installer never change it.
+# One setting per line: NAME=value. No spaces around =, and no comment after a value.
+# After a change, run: sudo systemctl restart mediamtx-webeditor
+#
+# WEB_IP: the address the web editor listens on.
+#   {default_ip} = every address on this server (the default).
+#   A private address, such as a VPN address (10.8.0.1, for example) = only that network.
+#   127.0.0.1 = this server only (use this with Caddy on the same server).
+#   If Caddy runs here, keep 127.0.0.1 or {default_ip}: Caddy sends visitors to localhost.
+# WEB_PORT: the port the web editor listens on (default {default_port}).
+# CONFIG_FILE: the MediaMTX configuration file the editor edits.
+# BACKUP_DIRECTORY: the folder where the editor keeps copies of that file.
+{lines}"""
+
+
+def settings_file_text(saved):
+    """The text of a new settings file: the values in `saved` are set, the others show their default."""
+    defaults = {'WEB_IP': DEFAULT_WEB_IP, 'WEB_PORT': str(DEFAULT_WEB_PORT),
+                'CONFIG_FILE': DEFAULT_CONFIG_FILE, 'BACKUP_DIRECTORY': DEFAULT_BACKUP_DIR}
+    lines = ''
+    if saved:
+        lines += ('# Saved from the previous web editor file when this version first started '
+                  f'({datetime.now().strftime("%Y-%m-%d %H:%M")}).\n')
+    for name in SETTINGS_KEYS:
+        lines += (f'{name}={saved[name]}\n' if name in saved else f'#{name}={defaults[name]}\n')
+    return SETTINGS_TEMPLATE.format(default_ip=DEFAULT_WEB_IP, default_port=DEFAULT_WEB_PORT, lines=lines)
+
+
+def ensure_settings_file(settings_path=None, live_file=None):
+    """First start with this version: make the settings file, keeping what the box does now.
+
+    Does nothing when the file exists. Otherwise it reads the newest .backup_* copy of the editor file
+    (an update, a re-run of the installer and a rollback all leave the file they replaced there), takes
+    the hand edits from it, and writes the file. Returns the values it found, saved or not: when
+    /etc cannot be written the caller still uses them for this start, and the warning says what to do.
+    """
+    settings_path = settings_path or SETTINGS_FILE
+    live_file = live_file or EDITOR_LIVE_FILE
+    if os.path.lexists(settings_path):
+        return {}, []
+    found, notes = {}, []
+    backups = sorted(glob.glob(live_file + '.backup_*'))
+    if backups:
+        try:
+            with open(backups[-1], 'r', encoding='utf-8', errors='replace') as f:
+                found = settings_from_previous_editor(f.read(), managed=infra_tak_unit())
+            if found:
+                notes.append('kept from the previous web editor file (' + os.path.basename(backups[-1]) + '): '
+                             + ', '.join(f'{k}={v}' for k, v in sorted(found.items())))
+        except OSError as e:
+            notes.append(f'could not read {backups[-1]} ({e.__class__.__name__}); nothing was kept from it')
+    try:
+        os.makedirs(os.path.dirname(settings_path), mode=0o755, exist_ok=True)
+        tmp = settings_path + '.new'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(settings_file_text(found))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, settings_path)
+        notes.append(f'wrote {settings_path}')
+    except OSError as e:
+        if found:
+            notes.append(f'WARNING: could not save {settings_path} ({e.__class__.__name__}). The values above are '
+                         'used for this start only. To keep them, create that file as root with these lines.')
+        # With nothing to keep, a server that cannot write /etc (an infra-TAK editor runs as its own user)
+        # has nothing to say: the defaults apply, as they did before this file existed.
+    return found, notes
+
+
+_FIRST_START_VALUES = {}
+if __name__ == '__main__':
+    # Only when the editor itself starts (the service): importing this file for a test or a check
+    # reads the settings and never writes /etc.
+    try:
+        _FIRST_START_VALUES, _first_start_notes = ensure_settings_file()
+        for _note in _first_start_notes:
+            print('Settings file: ' + _note, flush=True)
+    except Exception as _e:
+        print(f'WARNING: settings file: {_e.__class__.__name__}: {_e}', flush=True)
+
+WEB_SETTINGS, _SETTINGS_PROBLEMS = read_settings()
+# Values taken from the previous file that could not be saved still apply for this start.
+_unsaved, _unsaved_problems = validate_settings(_FIRST_START_VALUES)
+for _name, _value in _unsaved.items():
+    WEB_SETTINGS.setdefault(_name, _value)
+if not os.path.lexists(SETTINGS_FILE):
+    _SETTINGS_PROBLEMS = _SETTINGS_PROBLEMS + _unsaved_problems
+for _problem in _SETTINGS_PROBLEMS:
+    print(f'WARNING: {SETTINGS_FILE}: {_problem}', flush=True)
+
+# Where the web editor listens (set to what it really uses when it starts, see install_listen_override).
+LISTEN = {'host': WEB_SETTINGS.get('WEB_IP', DEFAULT_WEB_IP), 'port': int(WEB_SETTINGS.get('WEB_PORT', DEFAULT_WEB_PORT))}
+
+
+def install_listen_override(flask_app, settings=None):
+    """Make WEB_IP and WEB_PORT of the settings file the address the web editor listens on.
+
+    The listen call at the end of this file keeps its fixed text on purpose: infra-TAK changes that
+    text, so it must not move. This wraps the app's run method instead. A value in the settings file
+    replaces the call's own; a value that is not in the file leaves the call's own (so infra-TAK's
+    address and a box with no settings keep working as before). Prints the address it really uses.
+    """
+    settings = WEB_SETTINGS if settings is None else settings
+    original = flask_app.run
+
+    def run_with_settings(*args, **kwargs):
+        if settings.get('WEB_IP'):
+            kwargs['host'] = settings['WEB_IP']
+        if settings.get('WEB_PORT'):
+            kwargs['port'] = int(settings['WEB_PORT'])
+        if kwargs.get('host'):
+            LISTEN['host'] = kwargs['host']
+        if kwargs.get('port'):
+            LISTEN['port'] = int(kwargs['port'])
+        print(f"Starting web server on http://{LISTEN['host']}:{LISTEN['port']}", flush=True)
+        return original(*args, **kwargs)
+
+    flask_app.run = run_with_settings
+    return flask_app
+
+
 # Configuration
-CONFIG_FILE = os.environ.get('MEDIAMTX_CONFIG', '/opt/mediamtx/config/mediamtx.yml')
-BACKUP_DIR = os.environ.get('BACKUP_DIR', '/opt/mediamtx/backups')
+CONFIG_FILE = os.environ.get('MEDIAMTX_CONFIG') or WEB_SETTINGS.get('CONFIG_FILE', '/opt/mediamtx/config/mediamtx.yml')
+BACKUP_DIR = os.environ.get('BACKUP_DIR') or WEB_SETTINGS.get('BACKUP_DIRECTORY', '/opt/mediamtx/backups')
 SERVICE_NAME = 'mediamtx'
 AUTH_FILE = '/opt/mediamtx-webeditor/.auth/credentials'
 GROUP_METADATA_FILE = '/opt/mediamtx-webeditor/group_names.json'
@@ -120,6 +578,10 @@ SRT_PASSPHRASE_BACKUP_FILE = '/opt/mediamtx-webeditor/srt_passphrase_backup.json
 THEME_CONFIG_FILE = '/opt/mediamtx-webeditor/theme_config.json'
 LOGO_FILE = '/opt/mediamtx-webeditor/agency_logo'
 SHARE_LINKS_FILE = '/opt/mediamtx-webeditor/share_links.json'
+SHARE_LINK_VIEWER_DEFAULT_SECONDS = 14400
+SHARE_LINK_VIEWER_MAX_SECONDS = 86400
+SHARE_LINK_LEGACY_CAP_SECONDS = 86400  # links that never ended before the update end 24 hours after it
+SHARE_LINKS_CAP_MARKER_FILE = '/opt/mediamtx-webeditor/share_links_capped.json'
 SHARE_MODE_FILE = '/opt/mediamtx-webeditor/share_mode.json'
 PLAYBACK_MODE_FILE = '/opt/mediamtx-webeditor/playback_mode.json'
 # Ku-band simulator scripts (run on receiver to impair incoming stream traffic)
@@ -326,6 +788,24 @@ def is_hls_localhost_bound():
         pass
     return False
 
+def hls_live_sync_count():
+    """How many segments behind the live edge the player starts: 5, but never as far
+    back as the playlist is long.
+
+    MediaMTX drops the oldest segment in the playlist about one segment after it
+    listed it. hls.js starts liveSyncDurationCount segments from the end, so a count
+    at or above hlsSegmentCount starts at that oldest segment: a viewer on a slow link
+    asks for it after it is gone, gets 404, and no video starts (ops #900: 3 of 16
+    starts failed on a 3-segment playlist, a count of 4 or 5). One segment of room
+    keeps the first request on a segment that is still there. The default 7-segment
+    playlist, and the Satellite 7x3s preset, still get 5."""
+    try:
+        n = int(str(read_yaml_field('hlsSegmentCount', 7)).split(' #', 1)[0].strip())
+    except (TypeError, ValueError):
+        n = 7
+    return max(1, min(5, n - 1))
+
+
 def hls_player_tuning_js():
     """hls.js constructor options as a JS object literal, matched to hlsVariant.
 
@@ -361,26 +841,150 @@ def hls_player_tuning_js():
                 'liveDurationInfinity:true}')
     return ('{enableWorker:true,lowLatencyMode:false,backBufferLength:30,'
             'maxBufferLength:30,maxMaxBufferLength:60,'
-            'liveSyncDurationCount:5,liveMaxLatencyDurationCount:7,'
-            'liveDurationInfinity:true}')
+            'liveSyncDurationCount:%d,liveMaxLatencyDurationCount:7,'
+            'liveDurationInfinity:true}' % hls_live_sync_count())
 
 
 # Share links (token-based, no-login stream access)
+SHARE_LINKS_LIMITS_VERSION = 1  # stamped on every link this version makes; the 24 hour cap never touches a stamped link (ops #1323)
+_share_links_bad_logged = set()  # contents of an unreadable links file already reported in this run
+
+
+def _read_share_links_file():
+    """Read the links file. Returns (links, problem, raw).
+
+    problem is None when the file is fine or missing, else a short plain reason. links is {} then.
+    raw is the bytes read (None when the file could not be read at all). Writes nothing."""
+    try:
+        with open(SHARE_LINKS_FILE, 'rb') as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return {}, None, None
+    except (IOError, OSError) as e:
+        return {}, 'cannot be read (%s)' % (e.strerror or e), None
+    if not raw.strip():
+        return {}, 'is empty', raw
+    try:
+        links = json.loads(raw.decode('utf-8'))
+    except ValueError:
+        return {}, 'is cut off or not valid JSON', raw
+    if not isinstance(links, dict):
+        return {}, 'is not a list of links (the top level is not an object)', raw
+    return links, None, raw
+
+
+def _keep_bad_share_links_copy(raw):
+    """Keep what an unreadable links file held as share_links.json.bad-<time>, once per distinct content.
+    Returns the copy's file name, or None when no copy could be made."""
+    if raw is None:
+        return None
+    try:
+        for old in glob.glob(SHARE_LINKS_FILE + '.bad-*'):
+            try:
+                with open(old, 'rb') as f:
+                    if f.read() == raw:
+                        return os.path.basename(old)  # this very content is already kept
+            except (IOError, OSError):
+                continue
+        name = SHARE_LINKS_FILE + '.bad-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        n = 1
+        while os.path.exists(name):  # two different bad files in one second
+            n += 1
+            name = '%s.bad-%s-%d' % (SHARE_LINKS_FILE, time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()), n)
+        with open(name, 'wb') as f:
+            f.write(raw)
+        return os.path.basename(name)
+    except (IOError, OSError):
+        return None
+
+
+def _check_share_links_file(quiet=False):
+    """Read the links file and, when it is odd, keep a copy. Returns (links, problem, copy_name).
+    Prints one line per distinct bad content (never again for the same text) unless quiet."""
+    links, problem, raw = _read_share_links_file()
+    if problem is None:
+        return links, None, None
+    copy_name = _keep_bad_share_links_copy(raw)
+    key = (problem, raw)
+    if not quiet and key not in _share_links_bad_logged:
+        print("Warning: %s %s. Nothing is changed: %s. Treating it as no links until an admin makes one."
+              % (os.path.basename(SHARE_LINKS_FILE), problem,
+                 'a copy is kept as ' + copy_name if copy_name else 'no copy could be made'), flush=True)
+    _share_links_bad_logged.add(key)
+    return {}, problem, copy_name
+
+
 def load_share_links():
-    """Load share links from JSON file."""
-    if os.path.exists(SHARE_LINKS_FILE):
-        try:
-            with open(SHARE_LINKS_FILE, 'r') as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
-            pass
-    return {}
+    """Load share links from the JSON file.
+
+    An empty, cut-off or unreadable file gives {} here, but the file itself is never
+    replaced by a read: a copy is kept and one line is printed (ops #1323). The returned
+    dict may hold entries that are not objects (a newer version may add some); callers
+    skip those and save them back untouched."""
+    return _check_share_links_file()[0]
+
 
 def save_share_links(data):
     """Save share links to JSON file."""
     os.makedirs(os.path.dirname(SHARE_LINKS_FILE), exist_ok=True)
     with open(SHARE_LINKS_FILE, 'w') as f:
         json.dump(data, f, indent=2)
+
+
+def get_share_link(links, token):
+    """The link record for a token, or None when there is none or the entry is not a usable link."""
+    info = links.get(token)
+    if isinstance(info, dict) and isinstance(info.get('stream'), str) and info['stream']:
+        return info
+    return None
+
+
+def share_link_expired(info, now=None):
+    """True when the link has an end time that has passed. An end time that is not a number
+    is not treated as a time (the entry is odd, not expired)."""
+    exp = info.get('expires')
+    if not exp or isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return False
+    return exp < (time.time() if now is None else now)
+
+
+def cap_never_ending_share_links(now=None):
+    """Once per box, after the update that adds the viewer limits (ops #1272): give every
+    share link that never ends an end time 24 hours from now.
+
+    Old links are told from new ones by a stamp: every link made by this version (and later)
+    has limits_version, and the cap never touches a stamped link. So a never-ending link made on
+    purpose stays so, whatever happened to the marker file (deleted by hand, or never made
+    because the cap could not run). A link with no stamp was made before this version and is capped.
+    The marker file still says the cap ran, so a rerun does nothing.
+    Returns how many links were capped, or None when it could not run: it then prints one
+    line saying why, changes nothing it cannot finish, and tries again at the next start."""
+    if os.path.exists(SHARE_LINKS_CAP_MARKER_FILE):
+        return 0
+    now = time.time() if now is None else now
+    links, problem, copy_name = _check_share_links_file(quiet=True)
+    if problem:
+        print("Warning: old share links not capped: %s %s%s. The cap tries again at the next start."
+              % (os.path.basename(SHARE_LINKS_FILE), problem,
+                 ' (copy kept as %s)' % copy_name if copy_name else ''), flush=True)
+        return None
+    capped = 0
+    for tok in links:
+        info = get_share_link(links, tok)  # only real links: other entries (a number, or an object with no stream) are left as they are
+        if info is not None and not info.get('expires') and 'limits_version' not in info:
+            info['expires'] = now + SHARE_LINK_LEGACY_CAP_SECONDS
+            info['ttl_label'] = '24 hours (set by the update)'
+            capped += 1
+    try:
+        if capped:
+            save_share_links(links)
+        with open(SHARE_LINKS_CAP_MARKER_FILE, 'w') as f:
+            json.dump({'capped': capped, 'at': int(now)}, f)
+    except (IOError, OSError) as e:
+        print("Warning: old share links not capped: could not write (%s). The cap tries again at the next start."
+              % (e.strerror or e), flush=True)
+        return None
+    return capped
 
 def load_share_mode():
     """Load per-stream share mode: public = static link, private = token link. Default private."""
@@ -446,11 +1050,21 @@ def webrtc_available():
 
 
 def prune_expired_share_links(links):
-    """Remove expired links in-place, return pruned dict."""
+    """Remove expired links in-place, return pruned dict. Entries that are not objects are skipped and kept."""
     now = time.time()
-    expired = [tok for tok, info in links.items() if info.get('expires') and info['expires'] < now]
+    expired = [tok for tok, info in links.items() if isinstance(info, dict) and share_link_expired(info, now)]
     for tok in expired:
         del links[tok]
+    return links
+
+def load_pruned_share_links():
+    """Load the links, drop the expired ones, and write the file back only when one was dropped.
+    A visit that changes nothing writes nothing (ops #1323: a visit used to save {} over a bad file)."""
+    links = load_share_links()
+    before = len(links)
+    prune_expired_share_links(links)
+    if len(links) != before:
+        save_share_links(links)
     return links
 
 def hls_fetch_for_share(subpath, query_string=None):
@@ -520,29 +1134,200 @@ def admin_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
+USERS_FILE = '/opt/mediamtx-webeditor/users.json'
+
+# Console passwords are stored as werkzeug hashes ("scrypt:..$salt$hash" or
+# "pbkdf2:..$salt$hash"). Entries written by older versions are plain text and
+# are converted at the next successful login (users) or on approval (pending).
+_PASSWORD_HASH_RE = re.compile(r'^(scrypt|pbkdf2):[^$]+\$[^$]+\$[0-9a-f]+$')
+
+def hash_password(password):
+    """Hash a console password for storage"""
+    return generate_password_hash(password)
+
+def is_password_hashed(stored):
+    """True if the stored value is a werkzeug hash rather than plain text"""
+    return isinstance(stored, str) and _PASSWORD_HASH_RE.match(stored) is not None
+
+def verify_password(stored, password):
+    """Check a password against a stored value (hash, or legacy plain text)"""
+    if not isinstance(stored, str) or not isinstance(password, str):
+        return False
+    if is_password_hashed(stored):
+        return check_password_hash(stored, password)
+    return hmac.compare_digest(stored.encode('utf-8'), password.encode('utf-8'))
+
+# The first admin password is random and is written here (root-only, 0600) instead of
+# being printed on the login page. The file is deleted once that password is changed.
+INITIAL_PASSWORD_FILE = '/opt/mediamtx-webeditor/initial_admin_password.txt'
+# The old built-in login. No stored account may keep this password, and nobody may set it.
+BANNED_PASSWORDS = ('admin',)
+
+def _is_banned_password(password):
+    return str(password or '').strip().lower() in BANNED_PASSWORDS
+
+def password_problem(password):
+    """Return a message when a new password is not allowed, else None."""
+    if _is_banned_password(password):
+        return 'That password is not allowed. Pick a different one.'
+    return None
+
+def _write_initial_password_file(entries, heading='first login'):
+    """Save the generated passwords (list of (username, password)) for the server admin. 0600, no race.
+    Returns True when the file was written."""
+    try:
+        os.makedirs(os.path.dirname(INITIAL_PASSWORD_FILE), exist_ok=True)
+        fd = os.open(INITIAL_PASSWORD_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(f'# MediaMTX web editor: {heading}. Sign in, then change this password (Account tab).\n')
+            f.write('# This file is deleted when the password is changed.\n')
+            for name, pw in entries:
+                f.write(f'{name}: {pw}\n')
+        os.chmod(INITIAL_PASSWORD_FILE, 0o600)
+        print(f"INFO: a new web editor password was generated; it is in {INITIAL_PASSWORD_FILE} (root only)", flush=True)
+        return True
+    except OSError as e:
+        print(f"WARNING: could not write {INITIAL_PASSWORD_FILE}: {e}", flush=True)
+        return False
+
+def clear_initial_password_file():
+    try:
+        os.remove(INITIAL_PASSWORD_FILE)
+    except OSError:
+        pass
+
+def build_understands_hashed_passwords(path):
+    """True if the console file at path can check hashed passwords (v2.1.15 and later)."""
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            return 'def is_password_hashed(' in f.read()
+    except OSError:
+        return False
+
+def reset_hashed_passwords_for_old_build():
+    """Give every account with a hashed password a new random one, stored as plain text.
+
+    A console from before password hashing (v2.1.14 and earlier) compares what was typed with the
+    stored text, so after a rollback every hashed account would be locked out. Hashes cannot be
+    turned back into passwords, so each such account gets a new random password. The new
+    passwords go to INITIAL_PASSWORD_FILE (root only) first; users.json changes only after that
+    file is safely written. The next update converts them back to hashes at each login.
+    Returns the usernames that were reset, or None when the password file could not be written."""
+    try:
+        with open(USERS_FILE, 'r') as f:
+            users = json.load(f)
+    except (OSError, ValueError):
+        return []
+    entries = []
+    for user in users:
+        if isinstance(user, dict) and is_password_hashed(user.get('password')):
+            new_password = secrets.token_urlsafe(12)
+            user['password'] = new_password
+            entries.append((user.get('username', ''), new_password))
+    if not entries:
+        return []
+    if not _write_initial_password_file(entries, heading='new passwords after a rollback to an older version'):
+        return None
+    save_users(users)
+    return [name for name, _pw in entries]
+
 def load_users():
-    """Load all users from JSON file"""
-    users_file = '/opt/mediamtx-webeditor/users.json'
-    if os.path.exists(users_file):
+    """Load all users from JSON file.
+
+    A first run creates `admin` with a random password (saved to INITIAL_PASSWORD_FILE).
+    A box that still has the old `admin` / `admin` login is rotated the same way, so
+    the default can never be used again.
+    """
+    users = None
+    if os.path.exists(USERS_FILE):
+        # The file is there, so this is NOT a first run. If it cannot be read, stop: treating it as
+        # a first run would replace every account with a new admin (ops #1316).
         try:
-            with open(users_file, 'r') as f:
-                return json.load(f)
-        except:
-            pass
-    # Default admin user
-    default_users = [
-        {'username': 'admin', 'password': 'admin', 'role': 'admin'}
-    ]
-    save_users(default_users)
-    return default_users
+            with open(USERS_FILE, 'r') as f:
+                users = json.load(f)
+            if not isinstance(users, list) or not all(isinstance(u, dict) for u in users):
+                raise ValueError('users.json is not a list of accounts')
+        except Exception as e:
+            raise UsersFileUnreadable(_keep_unreadable_users_file(e))
+    if users is None:
+        password = secrets.token_urlsafe(12)
+        users = [{'username': 'admin', 'password': hash_password(password), 'role': 'admin'}]
+        save_users(users)
+        _write_initial_password_file([('admin', password)])
+        return users
+    rotated = []
+    for user in users:
+        stored = user.get('password')
+        if is_password_hashed(stored):
+            is_default = any(check_password_hash(stored, banned) for banned in BANNED_PASSWORDS)
+        else:
+            is_default = _is_banned_password(stored)
+        if is_default:
+            new_password = secrets.token_urlsafe(12)
+            user['password'] = hash_password(new_password)
+            rotated.append((user.get('username', ''), new_password))
+    if rotated:
+        save_users(users)
+        _write_initial_password_file(rotated)
+    return users
 
 def save_users(users):
-    """Save users to JSON file"""
-    users_file = '/opt/mediamtx-webeditor/users.json'
+    """Save users to JSON file. Written to a temp file and renamed into place, so a crash or a
+    full disk in the middle leaves the old file whole (ops #1316)."""
+    users_file = USERS_FILE
     os.makedirs(os.path.dirname(users_file), exist_ok=True)
-    with open(users_file, 'w') as f:
-        json.dump(users, f, indent=2)
-    os.chmod(users_file, 0o600)
+    tmp = users_file + '.tmp'
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(users, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, users_file)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class UsersFileUnreadable(Exception):
+    """users.json exists but cannot be read. str() is a plain sentence for the page."""
+
+
+@app.errorhandler(UsersFileUnreadable)
+def _users_file_unreadable_page(err):
+    from markupsafe import escape
+    if request.path.startswith('/api/'):
+        return jsonify({'success': False, 'error': str(err)}), 503
+    return ('<!doctype html><meta charset="utf-8"><title>Accounts file could not be read</title>'
+            '<body style="font-family:sans-serif;max-width:40em;margin:3em auto;padding:0 1em">'
+            '<h2>Accounts file could not be read</h2><p>' + str(escape(str(err))) + '</p></body>'), 503
+
+
+def _keep_unreadable_users_file(reason):
+    """Save a copy of the users file that could not be read (once per distinct content) and
+    return the sentence that tells the operator what happened. Never changes users.json."""
+    kept = ''
+    try:
+        import hashlib
+        with open(USERS_FILE, 'rb') as f:
+            raw = f.read()
+        kept = f'{USERS_FILE}.unreadable_{hashlib.sha256(raw).hexdigest()[:12]}'
+        if not os.path.exists(kept):
+            fd = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(raw)
+    except OSError:
+        kept = ''
+    print(f"ERROR: {USERS_FILE} could not be read ({reason}); accounts were NOT touched"
+          + (f", a copy is at {kept}" if kept else ''), flush=True)
+    return ('The list of console accounts (users.json) could not be read, so nothing was changed '
+            'and sign-in is stopped to keep your accounts safe. '
+            + (f'A copy of the file is saved as {kept}. ' if kept else 'A copy could not be saved. ')
+            + 'Restore or repair /opt/mediamtx-webeditor/users.json, then reload this page.')
 
 PENDING_REG_FILE = '/opt/mediamtx-webeditor/pending_registrations.json'
 
@@ -581,6 +1366,57 @@ def save_email_config(config):
     with open(EMAIL_CONFIG_FILE, 'w') as f:
         json.dump(config, f, indent=2)
     os.chmod(EMAIL_CONFIG_FILE, 0o600)
+
+def _clean_console_base_url(value):
+    """Return scheme://host[:port][/path] without a trailing slash, or '' if value is not a plain http(s) URL."""
+    from urllib.parse import urlsplit
+    value = (value or '').strip()
+    if not value or any(ch.isspace() or ch in '<>"\'\\' for ch in value):
+        return ''
+    try:
+        parts = urlsplit(value)
+        if parts.scheme not in ('http', 'https') or not parts.hostname:
+            return ''
+        parts.port  # raises ValueError on a bad port
+    except ValueError:
+        return ''
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return ''
+    return f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/')}"
+
+def _local_ip():
+    """This server's own primary IP. Opens a UDP socket but sends nothing."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('192.0.2.1', 9))
+            return s.getsockname()[0]
+    except OSError:
+        return '127.0.0.1'
+
+def get_console_base_url():
+    """Public base URL of this console, for links inside emails.
+
+    Never read from the request: Host and X-Forwarded-* are sent by the caller, so a
+    forged Host on /forgot-password would put an attacker's link (and the reset token)
+    in the user's mailbox. Order: MEDIAMTX_CONSOLE_URL env var, 'console_url' in
+    email_config.json, https://<certificate domain>, then this server's own IP on port 5000.
+    """
+    configured = _clean_console_base_url(os.environ.get('MEDIAMTX_CONSOLE_URL', ''))
+    if configured:
+        return configured
+    configured = _clean_console_base_url(load_email_config().get('console_url', ''))
+    if configured:
+        return configured
+    domain = get_streaming_domain().get('domain')
+    if domain:
+        return f'https://{domain}'
+    host = LISTEN['host'] if LISTEN['host'] not in ('0.0.0.0', '::', '') else _local_ip()
+    return f"http://{host}:{LISTEN['port']}"
+
+def console_url(path=''):
+    """Absolute link to a page on this console, built from get_console_base_url()."""
+    return f"{get_console_base_url()}/{path.lstrip('/')}"
 
 def send_email(subject, body, to_email=None):
     """Send email using configured method. Returns (success, error_message)"""
@@ -654,11 +1490,73 @@ def send_email(subject, body, to_email=None):
 
 def authenticate_user(username, password):
     """Authenticate user and return role"""
+    if _is_banned_password(password):
+        return None
     users = load_users()
     for user in users:
-        if user['username'] == username and user['password'] == password:
+        if user['username'] == username and verify_password(user.get('password'), password):
+            if not is_password_hashed(user.get('password')):
+                # Legacy plain-text entry: convert it now that the password is known
+                user['password'] = hash_password(password)
+                save_users(users)
             return user['role']
     return None
+
+# Login throttle: too many failures from one address, or against one username, lock
+# that address / username out for a while. Kept in memory (a restart clears it).
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 300
+_login_failures = {}
+_login_failures_lock = threading.Lock()
+
+def _client_address():
+    """Address to count login failures against.
+
+    Behind a reverse proxy on the same box (Caddy on infra-TAK) every request arrives from
+    127.0.0.1, so one person's typos would lock the form for everyone. Only then, and only
+    then, read X-Forwarded-For: the proxy puts the real address last, and anything the caller
+    sent sits to its left. Any other peer address is used as it is, so a caller cannot pick
+    its own bucket by sending the header itself.
+    """
+    peer = str(request.remote_addr or '?')
+    try:
+        if not ipaddress.ip_address(peer).is_loopback:
+            return peer
+    except ValueError:
+        return peer
+    forwarded = request.headers.get('X-Forwarded-For', '').split(',')[-1].strip()
+    try:
+        return str(ipaddress.ip_address(forwarded))
+    except ValueError:
+        return peer
+
+def _login_keys(username):
+    return ('ip:' + _client_address(), 'user:' + str(username or '').strip().lower()[:64])
+
+def login_wait_seconds(username, now=None):
+    """Seconds this login must wait, or 0 if it may try."""
+    now = time.time() if now is None else now
+    wait = 0
+    with _login_failures_lock:
+        for key in _login_keys(username):
+            recent = [t for t in _login_failures.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
+            if recent:
+                _login_failures[key] = recent
+            else:
+                _login_failures.pop(key, None)
+            if len(recent) >= LOGIN_MAX_FAILURES:
+                wait = max(wait, int(LOGIN_WINDOW_SECONDS - (now - recent[0])) + 1)
+    return wait
+
+def record_login_failure(username, now=None):
+    now = time.time() if now is None else now
+    with _login_failures_lock:
+        for key in _login_keys(username):
+            _login_failures.setdefault(key, []).append(now)
+
+def clear_login_failures(username):
+    with _login_failures_lock:
+        _login_failures.pop(_login_keys(username)[1], None)
 
 # Login Page Template
 LOGIN_TEMPLATE = '''
@@ -860,8 +1758,9 @@ LOGIN_TEMPLATE = '''
         {% if first_time %}
         <div class="first-time-notice">
             <strong>⚠️ First Time Login</strong>
-            Default credentials: admin / admin<br>
-            Change your password immediately after logging in!
+            Username: admin. The password was made at install and is saved on the server in<br>
+            <code>{{ initial_password_file }}</code> (root only).<br>
+            Change your password after logging in.
         </div>
         {% endif %}
         
@@ -1621,6 +2520,7 @@ HTML_TEMPLATE = '''
                     <div class="sidebar-group-items">
                         <button class="sidebar-item {% if tab == 'basic' %}active{% endif %}" onclick="showTab('basic', event)"><span class="sidebar-label">Basic Settings</span></button>
                         <button class="sidebar-item {% if tab == 'users' %}active{% endif %}" onclick="showTab('users', event)"><span class="sidebar-label">Users & Auth</span></button>
+                        <button class="sidebar-item {% if tab == 'streamkeys' %}active{% endif %}" onclick="showTab('streamkeys', event)"><span class="sidebar-label">Stream Keys</span></button>
                         <button class="sidebar-item {% if tab == 'protocols' %}active{% endif %}" onclick="showTab('protocols', event)"><span class="sidebar-label">Protocols</span></button>
                         <button class="sidebar-item {% if tab == 'hls' %}active{% endif %}" onclick="showTab('hls', event)"><span class="sidebar-label">HLS Tuning</span></button>
                         <button class="sidebar-item {% if tab == 'advanced' %}active{% endif %}" onclick="showTab('advanced', event)"><span class="sidebar-label">Advanced YAML</span></button>
@@ -1662,7 +2562,8 @@ HTML_TEMPLATE = '''
                 {{ message }}
             </div>
             <script>
-                // Auto-dismiss flash messages after 3 seconds
+                // Auto-dismiss flash messages after 3 seconds (errors, which can carry
+                // a firewall warning, stay 15 seconds so they can be read)
                 setTimeout(function() {
                     const msg = document.getElementById('flash-message');
                     if (msg) {
@@ -1677,7 +2578,7 @@ HTML_TEMPLATE = '''
                             window.history.replaceState({}, '', url);
                         }, 500);
                     }
-                }, 3000);
+                }, {{ 15000 if message_type in ('danger', 'warning') else 3000 }});
             </script>
             {% endif %}
             
@@ -1900,6 +2801,43 @@ HTML_TEMPLATE = '''
                 </div>
             </div>
             
+            <!-- Stream Keys Tab -->
+            <div id="streamkeys" class="tab-content {% if tab == 'streamkeys' %}active{% endif %}">
+                <h2 class="section-title">Stream Keys</h2>
+                <p class="help-text">Publish-only credentials for encoders (OBS, DJI drones, hardware encoders). Each key can publish to one stream path and nothing else: it cannot watch, and it cannot publish anywhere else.</p>
+
+                <div id="stream-keys-public-warning" class="alert alert-danger" style="display: none; margin-top: 20px;"></div>
+                <div id="stream-keys-rtmp-warning" class="alert alert-warning" style="display: none; margin-top: 20px;"></div>
+
+                <div class="alert alert-info" style="margin-top: 20px;">
+                    <strong>💡 How it works:</strong><br>
+                    Viewers watch the stream path (e.g. <code>live/field-camera</code>) with their own read credentials. Only the encoder holds the key, so knowing the path is not enough to publish over a live feed.<br>
+                    Rotating a key issues a new password and disconnects the encoder using the old one; revoking a key disconnects it for good. Other streams are not interrupted.
+                </div>
+
+                <div style="margin-top: 20px; padding: 20px; background: #2d2d2d; border-radius: 8px;">
+                    <h3 style="margin-top: 0;">Create Stream Key</h3>
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 15px;">
+                        <div class="form-group">
+                            <label>Label</label>
+                            <input type="text" id="sk-label" maxlength="60" placeholder="e.g., Field Camera" oninput="suggestStreamKeyPath()">
+                            <p class="help-text">Who or what uses this key</p>
+                        </div>
+                        <div class="form-group">
+                            <label>Stream Path</label>
+                            <input type="text" id="sk-path" placeholder="live/field-camera" oninput="this.dataset.touched = '1'">
+                            <p class="help-text">Where the encoder publishes. Format: <code>app/name</code>, e.g. <code>live/field-camera</code></p>
+                        </div>
+                    </div>
+                    <button class="btn btn-primary" onclick="createStreamKey()">+ Create Stream Key</button>
+                </div>
+
+                <h3 style="margin-top: 30px;">Stream Keys</h3>
+                <div id="stream-keys-list">
+                    <p style="color: #999;">Loading...</p>
+                </div>
+            </div>
+
             <!-- Protocols Tab -->
             <div id="protocols" class="tab-content {% if tab == 'protocols' %}active{% endif %}">
                 <h2 class="section-title">Protocol Settings</h2>
@@ -2867,7 +3805,7 @@ HTML_TEMPLATE = '''
                             Update Available: <span id="mtx-remote-version"></span>
                         </div>
                         <div style="font-size: 13px; color: #999; margin-bottom: 8px;">
-                            Current: <span id="mtx-current-version"></span> · Published <span id="mtx-published"></span>
+                            Current: <span id="mtx-current-version"></span><span id="mtx-published-wrap"> · Published <span id="mtx-published"></span></span>
                         </div>
                         <div id="mtx-release-notes" style="font-size: 13px; color: #ccc; white-space: pre-wrap; max-height: 150px; overflow-y: auto; padding: 10px; background: rgba(0,0,0,0.2); border-radius: 6px; margin-bottom: 12px;"></div>
                         <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
@@ -3737,6 +4675,10 @@ HTML_TEMPLATE = '''
                 loadMediaMTXUsers();
             }
             
+            if (tabName === 'streamkeys' && typeof loadStreamKeys === 'function') {
+                loadStreamKeys();
+            }
+
             // Load external sources when External Sources tab is opened
             if (tabName === 'sources' && typeof loadExternalSources === 'function') {
                 if (typeof loadNetbirdStatus === 'function') loadNetbirdStatus();
@@ -5604,6 +6546,155 @@ HTML_TEMPLATE = '''
         }
         // === END EXTERNAL SOURCES ===
 
+        // === STREAM KEYS ===
+        const streamKeyLabels = {};
+
+        function suggestStreamKeyPath() {
+            const pathField = document.getElementById('sk-path');
+            if (pathField.dataset.touched) return;
+            const slug = document.getElementById('sk-label').value.toLowerCase()
+                .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+            pathField.value = slug ? 'live/' + slug : '';
+        }
+
+        // The key's user name and path only ever go through data- attributes and
+        // escapeHtml(); no credential is written into an inline handler.
+        function streamKeyRow(label, value) {
+            return '<div style="margin: 8px 0;">' +
+                '<div style="color: #999; font-size: 12px; margin-bottom: 3px;">' + escapeHtml(label) + '</div>' +
+                '<div style="display: flex; gap: 8px; align-items: center;">' +
+                '<code style="flex: 1; min-width: 0; overflow-wrap: anywhere; background: #1a1a1a; padding: 6px 8px; border-radius: 4px;">' + escapeHtml(value) + '</code>' +
+                '<button class="btn btn-secondary" style="padding: 4px 10px;" onclick="copyStreamKeyValue(this)">Copy</button>' +
+                '</div></div>';
+        }
+
+        function copyStreamKeyValue(button) {
+            copyToClipboard(button.parentNode.querySelector('code').textContent);
+        }
+
+        function loadStreamKeys() {
+            fetch('/api/stream-keys')
+                .then(r => r.json())
+                .then(data => {
+                    const publicWarning = document.getElementById('stream-keys-public-warning');
+                    if (data.public_can_publish) {
+                        publicWarning.innerHTML = '<strong>⚠️ Public access lets anyone publish.</strong> While it is on, these keys protect nothing: anyone can publish to any path without a key. Turn it off, or remove the publish permission, in <a href="#" onclick="showTab(&quot;users&quot;, event); return false;">Users &amp; Auth</a>.';
+                        publicWarning.style.display = 'block';
+                    } else {
+                        publicWarning.style.display = 'none';
+                    }
+
+                    const warning = document.getElementById('stream-keys-rtmp-warning');
+                    if (!data.rtmp_enabled) {
+                        warning.innerHTML = '<strong>⚠️ RTMP is disabled.</strong> Keys still work over SRT and RTSP, but OBS and DJI need RTMP. Enable it in <a href="#" onclick="showTab(&quot;protocols&quot;, event); return false;">Configuration → Protocols</a>.';
+                        warning.style.display = 'block';
+                    } else {
+                        warning.style.display = 'none';
+                    }
+
+                    const container = document.getElementById('stream-keys-list');
+                    if (!data.keys || data.keys.length === 0) {
+                        container.innerHTML = '<p style="color: #999;">No stream keys yet.</p>';
+                        return;
+                    }
+                    let html = '';
+                    data.keys.forEach(k => {
+                        const u = k.urls || {};
+                        streamKeyLabels[k.user] = k.label;
+                        html += '<div style="background: #2d2d2d; padding: 20px; border-radius: 8px; margin-bottom: 15px; border-left: 4px solid #4CAF50;">';
+                        html += '<div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap;">';
+                        html += '<div><h4 style="margin: 0;">' + escapeHtml(k.label) + '</h4>';
+                        html += '<p style="margin: 5px 0; color: #999;">Publishes to <code>' + escapeHtml(k.path) + '</code> · user <code>' + escapeHtml(k.user) + '</code></p></div>';
+                        html += '<div style="display: flex; gap: 10px;">';
+                        html += '<button class="btn btn-secondary" data-user="' + escapeHtml(k.user) + '" onclick="rotateStreamKey(this.dataset.user)">🔄 Rotate</button>';
+                        html += '<button class="btn btn-danger" data-user="' + escapeHtml(k.user) + '" onclick="revokeStreamKey(this.dataset.user)">🗑️ Revoke</button>';
+                        html += '</div></div>';
+
+                        html += '<details style="margin-top: 10px;"><summary style="cursor: pointer;">Show publish settings</summary>';
+                        if (u.obs_server) {
+                            html += '<h4 style="margin: 15px 0 5px 0;">OBS / encoders with separate Server + Key</h4>';
+                            html += streamKeyRow('Server', u.obs_server);
+                            html += streamKeyRow('Stream Key', u.obs_key);
+                        }
+                        if (u.obs_server_tls) {
+                            html += streamKeyRow('Server (RTMPS, encrypted)', u.obs_server_tls);
+                            if (!u.obs_server) html += streamKeyRow('Stream Key', u.obs_key);
+                        }
+                        if (u.rtmp || u.rtmps) {
+                            html += '<h4 style="margin: 15px 0 5px 0;">DJI / single-URL encoders</h4>';
+                            if (u.rtmp) html += streamKeyRow('RTMP URL', u.rtmp);
+                            if (u.rtmps) html += streamKeyRow('RTMPS URL (encrypted)', u.rtmps);
+                        }
+                        if (u.srt || u.rtsp || u.rtsps) {
+                            html += '<h4 style="margin: 15px 0 5px 0;">Other protocols</h4>';
+                            if (u.srt) html += streamKeyRow('SRT URL', u.srt);
+                            if (u.rtsp) html += streamKeyRow('RTSP URL', u.rtsp);
+                            if (u.rtsps) html += streamKeyRow('RTSPS URL (encrypted)', u.rtsps);
+                        }
+                        html += '</details></div>';
+                    });
+                    container.innerHTML = html;
+                })
+                .catch(err => {
+                    document.getElementById('stream-keys-list').innerHTML = '<p style="color: #f44336;">Could not load stream keys: ' + escapeHtml(String(err)) + '</p>';
+                });
+        }
+
+        function streamKeyAction(url, body, doneMessage) {
+            return fetch(url, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(body)
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.success) {
+                    loadStreamKeys();
+                    if (typeof reloadYAMLContent === 'function') reloadYAMLContent();
+                    alert(doneMessage + (data.restarted ? ' MediaMTX had to restart to apply it, so live streams reconnected.' : ''));
+                } else {
+                    alert('Error: ' + data.error);
+                }
+                return data;
+            })
+            .catch(err => alert('Error: ' + err));
+        }
+
+        function createStreamKey() {
+            const label = document.getElementById('sk-label').value.trim();
+            const path = document.getElementById('sk-path').value.trim().replace(/^[/]+|[/]+$/g, '');
+            if (!label) { alert('Enter a label'); return; }
+            if (!/^[A-Za-z0-9_.~-]+([/][A-Za-z0-9_.~-]+)+$/.test(path)) {
+                alert('Stream path must look like live/name (letters, numbers, - _ . ~ and at least one "/")');
+                return;
+            }
+            if (path.charAt(0) === '~') { alert('Stream path cannot start with ~ (MediaMTX reads that as a regular expression)'); return; }
+            if (path.split('/').some(seg => seg === '.' || seg === '..')) { alert('Stream path cannot contain "." or ".." segments'); return; }
+            streamKeyAction('/api/stream-keys/create', {label, path}, 'Stream key created.')
+                .then(data => {
+                    if (data && data.success) {
+                        document.getElementById('sk-label').value = '';
+                        const pathField = document.getElementById('sk-path');
+                        pathField.value = '';
+                        delete pathField.dataset.touched;
+                    }
+                });
+        }
+
+        function rotateStreamKey(user) {
+            if (!confirm('Issue a new password for this key? The encoder using the current key will be disconnected and refused when it reconnects.')) return;
+            streamKeyAction('/api/stream-keys/rotate', {user}, 'Key rotated. Update the encoder with the new settings.');
+        }
+
+        function revokeStreamKey(user) {
+            if (!confirm('Revoke stream key "' + (streamKeyLabels[user] || user) + '"? The encoder using it will be disconnected and can no longer publish.')) return;
+            streamKeyAction('/api/stream-keys/revoke', {user}, 'Stream key revoked.');
+        }
+
+        if (document.getElementById('streamkeys')?.classList.contains('active')) {
+            loadStreamKeys();
+        }
+
         function editMediaMTXUser(username, password, groupName, permissions, ips, listIndex) {
             // Show the add form
             document.getElementById('add-mediamtx-user-form').style.display = 'block';
@@ -7321,7 +8412,7 @@ HTML_TEMPLATE = '''
         
         
         function rollbackMediaMTX() {
-            if (!confirm('This will:\\n\\n1. Stop MediaMTX\\n2. Restore the previous binary from backup\\n3. Restart MediaMTX\\n\\nActive streams will be interrupted. Continue?')) {
+            if (!confirm('This will:\\n\\n1. Stop MediaMTX\\n2. Restore the previous binary from backup\\n3. Restart MediaMTX\\n\\nYour settings, stream keys and passwords stay as they are now.\\nActive streams will be interrupted. Continue?')) {
                 return;
             }
             
@@ -7331,7 +8422,7 @@ HTML_TEMPLATE = '''
                 if (data.success) {
                     var msg = '✅ Rolled back to MediaMTX ' + (data.restored_version || 'previous version') + '.';
                     if (data.fields_removed && data.fields_removed.length > 0) {
-                        msg += ' | Auto-removed incompatible YAML fields: ' + data.fields_removed.join(', ');
+                        msg += ' | Your settings were kept, except these fields the older version does not know, which were taken out (the config from before is saved under Restore): ' + data.fields_removed.join(', ');
                     }
                     alert(msg);
                     // Refresh versions tab
@@ -7538,6 +8629,24 @@ HTML_TEMPLATE = '''
             .catch(() => alert('Request failed'));
         }
 
+        function versionNoticeHtml(data) {
+            if (!data || !data.success || !data.notice) { return ''; }
+            var when = '';
+            if (data.stale && data.checked_at) { when = ' (answer from ' + new Date(data.checked_at).toLocaleString() + ')'; }
+            return '<div style="color:#9ca3af;font-size:12px;margin-top:4px;">' + data.notice + when + '</div>';
+        }
+
+        function releaseNotesText(data) {
+            var notes = data && data.release_notes ? String(data.release_notes).trim() : '';
+            return notes || 'Release notes: see View on GitHub.';
+        }
+
+        function publishedText(data) {
+            if (!data || !data.published_at) { return ''; }
+            var d = new Date(data.published_at);
+            return isNaN(d.getTime()) ? '' : d.toLocaleDateString();
+        }
+
         function loadVersionsWebEditor() {
             fetch('/api/update/check')
             .then(res => res.json())
@@ -7547,7 +8656,7 @@ HTML_TEMPLATE = '''
                     info.innerHTML = '⚠️ Current: <strong style="color:#e5e5e5;">' + data.current_version + '</strong> — update available';
                     document.getElementById('ve-update-section').style.display = 'block';
                     document.getElementById('ve-remote-version').textContent = data.remote_version;
-                    document.getElementById('ve-release-notes').textContent = data.release_notes || 'No release notes.';
+                    document.getElementById('ve-release-notes').textContent = releaseNotesText(data);
                     document.getElementById('ve-github-link').href = data.html_url || '#';
                 } else if (data.success) {
                     info.innerHTML = '✅ Current: <strong style="color:#4ade80;">' + data.current_version + '</strong> — up to date';
@@ -7555,6 +8664,7 @@ HTML_TEMPLATE = '''
                 } else {
                     info.innerHTML = '⚠️ Could not check for updates: ' + (data.error || 'unknown error');
                 }
+                if (data.success) { info.innerHTML += versionNoticeHtml(data); }
             })
             .catch(() => {
                 document.getElementById('ve-version-info').innerHTML = '⚠️ Could not connect to GitHub';
@@ -7576,12 +8686,11 @@ HTML_TEMPLATE = '''
                     document.getElementById('mtx-update-section').style.display = 'block';
                     document.getElementById('mtx-remote-version').textContent = data.remote_version;
                     document.getElementById('mtx-current-version').textContent = data.current_version;
-                    document.getElementById('mtx-release-notes').textContent = data.release_notes || 'No release notes.';
+                    document.getElementById('mtx-release-notes').textContent = releaseNotesText(data);
                     document.getElementById('mtx-github-link').href = data.html_url || '#';
-                    if (data.published_at) {
-                        var d = new Date(data.published_at);
-                        document.getElementById('mtx-published').textContent = d.toLocaleDateString();
-                    }
+                    var pub = publishedText(data);
+                    document.getElementById('mtx-published').textContent = pub;
+                    document.getElementById('mtx-published-wrap').style.display = pub ? '' : 'none';
                     // Reset button state
                     document.getElementById('mtx-update-btn').disabled = false;
                     document.getElementById('mtx-update-btn').textContent = '⬆️ Upgrade MediaMTX';
@@ -7592,6 +8701,7 @@ HTML_TEMPLATE = '''
                 } else {
                     info.innerHTML = '⚠️ Could not check: ' + (data.error || 'unknown error');
                 }
+                if (data.success) { info.innerHTML += versionNoticeHtml(data); }
             })
             .catch(() => {
                 document.getElementById('mtx-version-info').innerHTML = '⚠️ Could not connect to GitHub';
@@ -7633,7 +8743,7 @@ HTML_TEMPLATE = '''
                     html += `</div>`;
                     list.innerHTML = html;
                 } else {
-                    list.innerHTML = '<span style="color: #666;">No previous versions available</span>';
+                    list.innerHTML = '<span style="color: #666;">' + (data.reason || 'No previous versions available') + '</span>';
                 }
             })
             .catch(() => {
@@ -7652,7 +8762,7 @@ HTML_TEMPLATE = '''
             .then(res => res.json())
             .then(data => {
                 if (data.success) {
-                    alert("✅ Web Editor rolled back to " + (data.restored_version || "previous version") + ". Page will reload.");
+                    alert("✅ Web Editor rolled back to " + (data.restored_version || "previous version") + ". Page will reload." + (data.notice ? " " + data.notice : ""));
                     setTimeout(function() {
                         window.location.href = '/?tab=versions&message=Rolled back to ' + (data.restored_version || 'previous version') + '&message_type=success';
                     }, 3000);
@@ -8377,6 +9487,82 @@ def read_yaml_users():
         traceback.print_exc()
         return []
 
+_CFG_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+
+def config_value(value, pattern, label):
+    """Return `value` (trimmed) when it fully matches `pattern`, else raise ValueError.
+
+    Every form value that ends up in mediamtx.yml goes through here (or through
+    set_config_line's control-character check), so a value can never carry a line
+    break or anything else that changes what the line means.
+    """
+    text = '' if value is None else str(value).strip()
+    if not re.fullmatch(pattern, text):
+        raise ValueError(f'Invalid value for {label}')
+    return text
+
+CFG_PORT = r'\d{1,5}'
+CFG_INT = r'\d{1,9}'
+CFG_DURATION = r'\d+(\.\d+)?(ms|s|m|h|d)?'
+CFG_SIZE = r'\d+(\.\d+)?[KMGkmg]?[Bb]?'
+CFG_HOST_CHARS = r'[A-Za-z0-9._:\[\]-]*'
+
+def config_port(value, label):
+    text = config_value(value, CFG_PORT, label)
+    if not 1 <= int(text) <= 65535:
+        raise ValueError(f'Invalid value for {label}')
+    return text
+
+def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
+    """Set a line in mediamtx.yml without a shell or sed.
+
+    Every line that starts with `prefix` is replaced by the first of `new_lines`
+    (a string or a list of strings, no line breaks). `prefix=None` skips the
+    replace. When no line matched, `new_lines` are inserted after the first line
+    that starts with `insert_after`, or before the first that starts with
+    `insert_before`. Returns True when the file was changed.
+
+    This replaces `sed -i "s/^key: .*/key: {value}/"`: GNU sed reads `/`, `&`, `\\`,
+    and the `e` and `w` flags inside the value, so a form value could run a command
+    as root or write a file. Here the value is only ever data.
+    """
+    if isinstance(new_lines, str):
+        new_lines = [new_lines]
+    for line in new_lines:
+        if _CFG_CONTROL_CHARS.search(line):
+            raise ValueError('Config values cannot contain line breaks or control characters')
+    with open(CONFIG_FILE, 'r') as f:
+        lines = f.readlines()
+    out = []
+    found = False
+    for line in lines:
+        if prefix is not None and line.startswith(prefix):
+            out.append(new_lines[0] + '\n')
+            found = True
+        else:
+            out.append(line)
+    if not found:
+        anchor = insert_after if insert_after is not None else insert_before
+        if anchor is None:
+            return False
+        block = [l + '\n' for l in new_lines]
+        out2 = []
+        done = False
+        for line in out:
+            if not done and insert_before is not None and line.startswith(insert_before):
+                out2.extend(block)
+                done = True
+            out2.append(line)
+            if not done and insert_after is not None and line.startswith(insert_after):
+                out2.extend(block)
+                done = True
+        if not done:
+            return False
+        out = out2
+    with open(CONFIG_FILE, 'w') as f:
+        f.writelines(out)
+    return True
+
 def set_listen_address(field, port):
     """Change a listener's port while preserving whatever host it is bound to.
 
@@ -8391,29 +9577,17 @@ def set_listen_address(field, port):
     :8888 URLs.
     """
     try:
+        port = config_port(port, field)
         current = str(read_yaml_field(field, '') or '')
         host = current.rsplit(':', 1)[0] if ':' in current else ''
-        if '/' in host:
+        if not re.fullmatch(CFG_HOST_CHARS, host):
             host = ''
-        subprocess.run(['sed', '-i', f's/^{field}: .*/{field}: {host}:{port}/', CONFIG_FILE], check=True)
+        set_config_line(f'{field}:', f'{field}: {host}:{port}')
         return True
     except Exception as e:
         print(f"ERROR in set_listen_address({field}): {e}", flush=True)
         return False
 
-
-def save_config_sed(field, value):
-    """Save a single field using sed - avoids YAML corruption"""
-    try:
-        # Escape special characters for sed
-        value_escaped = str(value).replace('/', '\\/')
-        
-        # Use sed to update the field
-        subprocess.run(['sed', '-i', f's/^{field}: .*/{field}: {value_escaped}/', CONFIG_FILE], check=True)
-        return True
-    except Exception as e:
-        print(f"ERROR in save_config_sed: {e}", flush=True)
-        return False
 
 def set_scalar_field(field, value, after_field=None):
     """Set a top-level scalar field, tolerating the next-line value style.
@@ -8711,22 +9885,29 @@ def login():
     if request.method == 'POST':
         username = request.form.get('username')
         password = request.form.get('password')
-        
+
+        wait = login_wait_seconds(username)
+        if wait:
+            minutes = (wait + 59) // 60
+            return render_template_string(LOGIN_TEMPLATE, error=f'Too many failed logins. Try again in {minutes} minute(s).', first_time=False, theme=theme, logo_exists=logo_exists, registration_enabled=reg_enabled, message=None), 429
+
         role = authenticate_user(username, password)
         
         if role:
+            clear_login_failures(username)
             session['logged_in'] = True
             session['username'] = username
             session['role'] = role
             return redirect(url_for('index'))
         else:
+            record_login_failure(username)
             return render_template_string(LOGIN_TEMPLATE, error='Invalid username or password', first_time=False, theme=theme, logo_exists=logo_exists, registration_enabled=reg_enabled, message=None)
     
     # Check if this is first time (default credentials still in use)
-    users = load_users()
-    first_time = any(u['username'] == 'admin' and u['password'] == 'admin' for u in users)
+    load_users()  # creates the first admin (random password) on a new box
+    first_time = os.path.exists(INITIAL_PASSWORD_FILE)
     
-    return render_template_string(LOGIN_TEMPLATE, first_time=first_time, error=None, theme=theme, logo_exists=logo_exists, registration_enabled=reg_enabled, message=message)
+    return render_template_string(LOGIN_TEMPLATE, first_time=first_time, initial_password_file=INITIAL_PASSWORD_FILE, error=None, theme=theme, logo_exists=logo_exists, registration_enabled=reg_enabled, message=message)
 
 @app.route('/logout')
 def logout():
@@ -8767,6 +9948,8 @@ def register():
             error = 'Username must be at least 3 characters'
         elif len(password) < 6:
             error = 'Password must be at least 6 characters'
+        elif password_problem(password):
+            error = password_problem(password)
         elif password != confirm:
             error = 'Passwords do not match'
         elif not all(c.isalnum() or c == '_' for c in username):
@@ -8793,7 +9976,7 @@ def register():
             'email': email,
             'agency': agency,
             'username': username,
-            'password': password,
+            'password': hash_password(password),
             'requested_at': datetime.datetime.now().isoformat()
         }
         if reason:
@@ -8804,7 +9987,7 @@ def register():
         # Send email notification to admin
         try:
             theme = load_theme()
-            login_url = request.url_root + 'login'
+            login_url = console_url('login')
             reason_html = f'<tr><td style="padding: 8px; color: #666;">Reason</td><td style="padding: 8px; color: #ff9800;">{reason}</td></tr>' if reason else ''
             subject = f"[{theme['headerTitle']}] New Access Request: {full_name}"
             body = f"""
@@ -8877,7 +10060,7 @@ def forgot_password():
                 save_reset_tokens(tokens)
                 
                 # Send reset email
-                reset_url = f"{request.url_root}reset-password?token={token}"
+                reset_url = console_url(f"reset-password?token={token}")
                 subject = f"[{theme['headerTitle']}] Password Reset"
                 body = f"""
                 <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px;">
@@ -8961,6 +10144,8 @@ def reset_password():
         
         if len(new_password) < 6:
             error = 'Password must be at least 6 characters'
+        elif password_problem(new_password):
+            error = password_problem(new_password)
         elif new_password != confirm_password:
             error = 'Passwords do not match'
         else:
@@ -8969,9 +10154,11 @@ def reset_password():
             users = load_users()
             for u in users:
                 if u['username'] == username:
-                    u['password'] = new_password
+                    u['password'] = hash_password(new_password)
                     break
             save_users(users)
+            if username == 'admin':
+                clear_initial_password_file()
             
             # Delete used token
             del tokens[token]
@@ -9054,7 +10241,7 @@ def change_password():
         return redirect(f'/?message=User not found&message_type=danger&tab={tab}')
     
     # Verify current password
-    if current_password != current_user['password']:
+    if not verify_password(current_user.get('password'), current_password):
         return redirect(f'/?message=Current password is incorrect&message_type=danger&tab={tab}')
     
     # Verify new passwords match
@@ -9064,10 +10251,16 @@ def change_password():
     # Verify new password is not empty
     if not new_password or len(new_password) < 4:
         return redirect(f'/?message=New password must be at least 4 characters&message_type=danger&tab={tab}')
+
+    problem = password_problem(new_password)
+    if problem:
+        return redirect(f'/?message={quote(problem)}&message_type=danger&tab={tab}')
     
     # Update password
-    current_user['password'] = new_password
+    current_user['password'] = hash_password(new_password)
     save_users(users)
+    if username == 'admin':
+        clear_initial_password_file()
     
     return redirect(f'/?message=Password changed successfully&message_type=success&tab={tab}')
 
@@ -9113,6 +10306,62 @@ def is_valid_stream_name(name):
     `..` segment that would climb out of the path. Checked wherever a stream name
     from a URL reaches MediaMTX or is written into a page."""
     return bool(STREAM_NAME_RE.match(name or '')) and not any(s in ('.', '..') for s in name.split('/'))
+
+
+READER_TYPE_NAMES = {
+    'hlsMuxer': 'HLS', 'hlsSession': 'HLS',
+    'rtspSession': 'RTSP', 'rtspConn': 'RTSP',
+    'rtspsSession': 'RTSPS', 'rtspsConn': 'RTSPS',
+    'rtmpConn': 'RTMP', 'rtmpsConn': 'RTMPS',
+    'webRTCSession': 'WebRTC', 'srtConn': 'SRT', 'moqSession': 'MoQ',
+}
+
+
+def reader_type_name(reader_type):
+    """Short viewer-type label for a MediaMTX reader type (names differ between 1.21 and 1.22)."""
+    return READER_TYPE_NAMES.get(reader_type) or str(reader_type or 'unknown').upper()
+
+
+def path_reader_count(path_item):
+    """Number of readers on a MediaMTX path item (a /v3/paths/list or /v3/paths/get answer).
+
+    MediaMTX 1.22.0 adds `readerCount` and deprecates the `readers` list (no removal
+    version given). Use `readerCount` when it is there, else the old field: a list
+    (count it) or a plain number (older answers). ops #1648.
+    """
+    if not isinstance(path_item, dict):
+        return 0
+    count = path_item.get('readerCount')
+    if isinstance(count, int) and not isinstance(count, bool):
+        return max(0, count)
+    readers = path_item.get('readers')
+    if isinstance(readers, list):
+        return len(readers)
+    if isinstance(readers, int) and not isinstance(readers, bool):
+        return max(0, readers)
+    return 0
+
+
+def path_reader_items(path_item, path_name):
+    """The readers on a path as a list of {'type': ...} dicts, for the viewer breakdown.
+
+    Takes the `readers` list from the answer when MediaMTX still sends it. When it does
+    not (the field is deprecated since 1.22.0) and the path has readers, asks
+    /v3/paths/readers/list for the first page. Any failure gives an empty list: the
+    count still shows, only the breakdown by type is missing.
+    """
+    if isinstance(path_item, dict) and isinstance(path_item.get('readers'), list):
+        return [r for r in path_item['readers'] if isinstance(r, dict)]
+    if path_reader_count(path_item) <= 0:
+        return []
+    try:
+        # _mtx_api_get holds the API address (infra-TAK's overlay rewrites it in one place)
+        answer = _mtx_api_get('/v3/paths/readers/list?path=' + quote(path_name, safe='') + '&itemsPerPage=100')
+        if isinstance(answer, dict):
+            return [r for r in (answer.get('items') or []) if isinstance(r, dict)]
+    except Exception:
+        pass
+    return []
 
 
 @app.route('/api/streams')
@@ -9178,35 +10427,14 @@ def api_streams():
                             detail_data = detail_response.json()
                             
                             # Get reader count and breakdown by type
-                            readers_data = detail_data.get('readers', [])
-                            if isinstance(readers_data, list):
-                                stream_info['readers'] = len(readers_data)
-                                
-                                # Count readers by type
-                                reader_breakdown = {}
-                                for reader in readers_data:
-                                    reader_type = reader.get('type', 'unknown')
-                                    # Simplify type names
-                                    if reader_type == 'hlsMuxer':
-                                        type_name = 'HLS'
-                                    elif reader_type == 'rtspSession':
-                                        type_name = 'RTSP'
-                                    elif reader_type == 'rtmpConn':
-                                        type_name = 'RTMP'
-                                    elif reader_type == 'webRTCSession':
-                                        type_name = 'WebRTC'
-                                    elif reader_type == 'srtConn':
-                                        type_name = 'SRT'
-                                    else:
-                                        type_name = reader_type.upper()
-                                    
-                                    reader_breakdown[type_name] = reader_breakdown.get(type_name, 0) + 1
-                                
-                                stream_info['reader_breakdown'] = reader_breakdown
-                            else:
-                                stream_info['readers'] = readers_data
-                                stream_info['reader_breakdown'] = {}
-                            
+                            # MediaMTX 1.22.0+ sends readerCount; the readers list is deprecated (ops #1648)
+                            stream_info['readers'] = path_reader_count(detail_data)
+                            reader_breakdown = {}
+                            for reader in path_reader_items(detail_data, path_name):
+                                type_name = reader_type_name(reader.get('type', 'unknown'))
+                                reader_breakdown[type_name] = reader_breakdown.get(type_name, 0) + 1
+                            stream_info['reader_breakdown'] = reader_breakdown
+
                             # Check for live/ path readers (subtract 1 for FFmpeg)
                             # Only query if the live/ path actually exists
                             live_path_name = f'live/{path_name}'
@@ -9215,31 +10443,14 @@ def api_streams():
                                     live_response = requests.get(f'http://127.0.0.1:9898/v3/paths/get/{live_path_name}', timeout=1)
                                     if live_response.status_code == 200:
                                         live_data = live_response.json()
-                                        live_readers = live_data.get('readers', [])
-                                        if isinstance(live_readers, list):
-                                            # Subtract 1 for internal FFmpeg, don't go below 0
-                                            live_count = max(0, len(live_readers) - 1)
-                                            if live_count > 0:
-                                                stream_info['readers'] += live_count
-                                                # Add to breakdown
-                                                for reader in live_readers[:-1]:  # Skip last one (FFmpeg)
-                                                    reader_type = reader.get('type', 'unknown')
-                                                    if reader_type == 'rtspSession':
-                                                        type_name = 'RTSP'
-                                                    elif reader_type == 'hlsMuxer':
-                                                        type_name = 'HLS'
-                                                    elif reader_type == 'rtmpConn':
-                                                        type_name = 'RTMP'
-                                                    elif reader_type == 'webRTCSession':
-                                                        type_name = 'WebRTC'
-                                                    elif reader_type == 'srtConn':
-                                                        type_name = 'SRT'
-                                                    else:
-                                                        type_name = reader_type.upper()
-                                                    
-                                                    if 'reader_breakdown' not in stream_info:
-                                                        stream_info['reader_breakdown'] = {}
-                                                    stream_info['reader_breakdown'][type_name] = stream_info['reader_breakdown'].get(type_name, 0) + 1
+                                        # Subtract 1 for internal FFmpeg, don't go below 0
+                                        live_count = max(0, path_reader_count(live_data) - 1)
+                                        if live_count > 0:
+                                            stream_info['readers'] += live_count
+                                            # Add to breakdown
+                                            for reader in path_reader_items(live_data, live_path_name)[:-1]:  # Skip last one (FFmpeg)
+                                                type_name = reader_type_name(reader.get('type', 'unknown'))
+                                                stream_info['reader_breakdown'][type_name] = stream_info['reader_breakdown'].get(type_name, 0) + 1
                                 except:
                                     pass
                             
@@ -9324,6 +10535,9 @@ def api_add_webeditor_user():
     
     if not email:
         return jsonify({'success': False, 'error': 'Email required'}), 400
+
+    if password_problem(password):
+        return jsonify({'success': False, 'error': password_problem(password)}), 400
     
     if role not in ['admin', 'viewer']:
         return jsonify({'success': False, 'error': 'Invalid role'}), 400
@@ -9334,7 +10548,7 @@ def api_add_webeditor_user():
     if any(u['username'] == username for u in users):
         return jsonify({'success': False, 'error': 'Username already exists'}), 400
     
-    users.append({'username': username, 'email': email, 'password': password, 'role': role})
+    users.append({'username': username, 'email': email, 'password': hash_password(password), 'role': role})
     save_users(users)
     
     return jsonify({'success': True})
@@ -9454,7 +10668,8 @@ def api_approve_registration():
     
     users.append({
         'username': reg['username'],
-        'password': reg['password'],
+        # Registrations saved by older versions hold plain text: hash them here
+        'password': reg['password'] if is_password_hashed(reg['password']) else hash_password(reg['password']),
         'role': role,
         'full_name': reg.get('full_name', ''),
         'email': reg.get('email', ''),
@@ -9471,7 +10686,7 @@ def api_approve_registration():
     # Send approval email to user
     try:
         theme = load_theme()
-        login_url = request.url_root + 'login'
+        login_url = console_url('login')
         subject = f"[{theme['headerTitle']}] Access Approved!"
         body = f"""
         <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px;">
@@ -9546,6 +10761,10 @@ def api_email_config():
         'smtp_from': data.get('smtp_from', ''),
         'notify_email': data.get('notify_email', '')
     }
+    # No form field for this yet: keep a hand-set value so saving email settings does not drop it.
+    previous_console_url = load_email_config().get('console_url')
+    if previous_console_url:
+        config['console_url'] = previous_console_url
     
     save_email_config(config)
     return jsonify({'success': True})
@@ -9570,6 +10789,392 @@ def api_email_test():
         return jsonify({'success': True})
     else:
         return jsonify({'success': False, 'error': error})
+
+# === STREAM KEYS ===
+#
+# A stream key is a MediaMTX user that may publish to exactly one path and do
+# nothing else:
+#
+#     # Stream Key: Field Camera
+#     - user: sk_3f9a1c2e
+#       pass: "Xq7..."
+#       ips: []
+#       permissions:
+#       - action: publish
+#         path: live/field-camera
+#
+# The credentials ride in the RTMP query string, so OBS gets
+# Server `rtmp://host:1935/live` and Stream Key `field-camera?user=..&pass=..`.
+# Keeping the secret in the credentials rather than the path is the point: a
+# viewer has to know the path to watch, and a path-as-secret key would hand every
+# viewer the ability to publish over the live feed.
+#
+# Keys are recognised by the `sk_` user prefix AND that structure, so a
+# hand-written user such as `drone1` with one scoped publish grant stays on the
+# Users & Auth tab. The label is stored as the user's group name, so
+# add_group_comments_to_yaml_FIXED() keeps the comment above it through ruamel
+# saves made elsewhere in the editor.
+#
+# MediaMTX hot-reloads mediamtx.yml, so creating a key does not restart it (a
+# restart drops every live feed). Rotate and revoke only end the sessions that
+# are publishing on that key's path. If the reload cannot be confirmed through
+# the API, the change falls back to a restart rather than leaving the old
+# credentials in force.
+
+STREAM_KEY_USER_PREFIX = 'sk_'
+STREAM_KEY_LABEL_PREFIX = 'Stream Key: '
+STREAM_PATH_RE = re.compile(r'^[A-Za-z0-9_.~-]+(/[A-Za-z0-9_.~-]+)+$')
+# Control characters, plus every C1 control (U+0085 NEL among them) and U+2028 /
+# U+2029: YAML treats all of these as line breaks, so one in a label would end the
+# `# Stream Key:` comment and let the rest of the label be read as config.
+STREAM_LABEL_STRIP_RE = re.compile('[\x00-\x1f\x7f-\x9f  ]')
+
+
+def clean_stream_key_label(raw):
+    return STREAM_LABEL_STRIP_RE.sub('', str(raw or '')).strip()[:60]
+
+
+def stream_key_path_error(path):
+    """Why `path` cannot be a stream key's path, or None if it can."""
+    if not STREAM_PATH_RE.match(path):
+        return 'Stream path must look like live/name (letters, numbers, - _ . ~ and at least one "/")'
+    if path.startswith('~'):
+        return 'Stream path cannot start with ~ (MediaMTX reads that as a regular expression)'
+    if any(seg in ('.', '..') for seg in path.split('/')):
+        return 'Stream path cannot contain "." or ".." segments'
+    return None
+
+
+def is_stream_key_user(u):
+    perms = list(u.get('permissions') or [])
+    return (str(u.get('user') or '').startswith(STREAM_KEY_USER_PREFIX) and bool(u.get('pass'))
+            and len(perms) == 1 and perms[0].get('action') == 'publish'
+            and bool(str(perms[0].get('path') or '').strip('\'"')))
+
+
+def _stream_key_block(lines, username):
+    """(start, end) of the `- user: <username>` entry, including the `# Stream Key:`
+    label comment directly above it. Works for both layouts (see find_auth_users_section)."""
+    section = find_auth_users_section(lines)
+    if not section:
+        return None
+    key, end, _ = section
+    for i in range(key + 1, end):
+        stripped = lines[i].strip()
+        if not stripped.startswith('- user:'):
+            continue
+        if stripped.split(':', 1)[1].strip().strip('\'"') != username:
+            continue
+        indent = len(lines[i]) - len(lines[i].lstrip())
+        j = i + 1
+        while j < end:
+            nxt = lines[j].rstrip('\n')
+            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent:
+                break
+            j += 1
+        start = i
+        if i > 0 and lines[i - 1].lstrip().startswith('# ' + STREAM_KEY_LABEL_PREFIX):
+            start = i - 1
+        return start, j
+    return None
+
+
+def _write_config_lines(lines):
+    """Validate, back up, then write mediamtx.yml. Returns an error string or None."""
+    text = ''.join(lines)
+    try:
+        parsed = YAML(typ='safe').load(text)
+        if not isinstance(parsed, dict) or 'authInternalUsers' not in parsed:
+            raise ValueError('authInternalUsers missing')
+    except Exception as e:
+        return f'The result would not be valid config ({e}); mediamtx.yml was left unchanged'
+    backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
+    subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
+    with open(CONFIG_FILE, 'w') as f:
+        f.write(text)
+    return None
+
+
+def _mtx_api_get(path):
+    import requests
+    r = requests.get('http://127.0.0.1:9898' + path, auth=('any', ''), timeout=3)
+    return r.json() if r.status_code == 200 else None
+
+
+def _mtx_users_applied(check, wait=6.0):
+    """True once MediaMTX's running config satisfies check(authInternalUsers), polling
+    while it hot-reloads. False if it never does or the API cannot be read. (The API
+    shows passwords as <redacted>, so a check can tell users apart, not passwords.)"""
+    deadline = time.time() + wait
+    while True:
+        try:
+            conf = _mtx_api_get('/v3/config/global/get') or {}
+            users = conf.get('authInternalUsers')
+            if users is not None and check(users):
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+# (v1.21.0 and newer name, older name). MediaMTX renamed these API paths in v1.21.0 and
+# still answers the old ones as aliases, but upstream may drop them, so try the new
+# name first and fall back to the old one when it 404s (older MediaMTX).
+PUBLISHER_LISTS = (
+    ('rtmp/conns', 'rtmpconns'),
+    ('rtmps/conns', 'rtmpsconns'),
+    ('rtsp/sessions', 'rtspsessions'),
+    ('rtsps/sessions', 'rtspssessions'),
+    ('srt/conns', 'srtconns'),
+    ('webrtc/sessions', 'webrtcsessions'),
+)
+
+
+def kick_publishers(path):
+    """End the sessions publishing to `path`, and nothing else. Only the encoder
+    using the key can be publishing there, and MediaMTX does not drop a session when
+    its credentials change, so a rotated or revoked key keeps streaming until kicked.
+    Returns how many sessions were ended."""
+    import requests
+    kicked = 0
+    for kinds in PUBLISHER_LISTS:
+        for kind in kinds:
+            try:
+                data = _mtx_api_get(f'/v3/{kind}/list')
+            except Exception:
+                continue
+            if data is None:
+                continue  # this name is not known to this MediaMTX, try the other
+            for item in data.get('items') or []:
+                if item.get('path') != path or item.get('state') != 'publish' or not item.get('id'):
+                    continue
+                try:
+                    r = requests.post(f'http://127.0.0.1:9898/v3/{kind}/kick/{item["id"]}', auth=('any', ''), timeout=3)
+                    if r.status_code == 200:
+                        kicked += 1
+                except Exception as e:
+                    print(f"Warning: could not end {kind} session on {path}: {e}", flush=True)
+            break  # listed fine under this name; do not list the same sessions again under the alias
+    return kicked
+
+
+def _apply_key_change(check, path=None, settle=0):
+    """After mediamtx.yml changed: wait for the hot reload, restarting MediaMTX only
+    if it cannot be confirmed; then end that key's publishers if `path` is given.
+    `settle` is a pause (seconds) to let a change the API cannot show, such as a new
+    password, take effect before the sessions are ended. Returns True if MediaMTX
+    had to be restarted."""
+    restarted = False
+    ok = _mtx_users_applied(check)
+    if ok and settle:
+        time.sleep(settle)
+    if not ok:
+        print("Stream keys: hot reload not confirmed, restarting MediaMTX", flush=True)
+        try:
+            mtx_restart_checked()
+            time.sleep(3)
+            restarted = True
+        except Exception as e:
+            print(f"WARNING: MediaMTX restart after stream key change failed: {e}", flush=True)
+    elif path:
+        kick_publishers(path)
+    return restarted
+
+
+def public_access_can_publish():
+    """True when the public (no-login) `any` user may publish: then a stream key
+    protects nothing, because anyone can publish to the same path without it."""
+    try:
+        with open(CONFIG_FILE, 'r') as f:
+            lines = f.read().split('\n')
+        block = find_public_any_block(lines)
+        if not block:
+            return False
+        return any(re.match(r'\s*(-\s+)?action:\s*publish\b', ln) for ln in lines[block[0]:block[1]])
+    except Exception:
+        return False
+
+
+def _stream_key_host():
+    domain = get_streaming_domain().get('domain')
+    return domain or request.host.split(':')[0]
+
+
+def _stream_key_port(field, default):
+    """Port number of a listener field such as `rtmpAddress: :1935`."""
+    value = str(read_yaml_field(field, '') or '')
+    port = value.rsplit(':', 1)[-1].strip()
+    return port if port.isdigit() else default
+
+
+def stream_key_urls(path, user, password, host):
+    """Publish settings for one key, only for protocols that are switched on."""
+    app_name, _, stream_name = path.rpartition('/')
+    creds = f'user={user}&pass={password}'
+    urls = {}
+    if read_yaml_flag('rtmp'):
+        enc = read_yaml_field('rtmpEncryption', 'no')
+        if enc != 'strict':
+            port = _stream_key_port('rtmpAddress', '1935')
+            urls['rtmp'] = f'rtmp://{host}:{port}/{path}?{creds}'
+            urls['obs_server'] = f'rtmp://{host}:{port}/{app_name}'
+        if enc in ('optional', 'strict'):
+            port = _stream_key_port('rtmpsAddress', '1936')
+            urls['rtmps'] = f'rtmps://{host}:{port}/{path}?{creds}'
+            urls['obs_server_tls'] = f'rtmps://{host}:{port}/{app_name}'
+        urls['obs_key'] = f'{stream_name}?{creds}'
+    if read_yaml_flag('srt'):
+        srt = f'srt://{host}:{_stream_key_port("srtAddress", "8890")}?streamid=publish:{path}:{user}:{password}'
+        passphrase = ''
+        try:
+            passphrase = str((load_config() or {}).get('pathDefaults', {}).get('srtPublishPassphrase') or '')
+        except Exception:
+            pass
+        if passphrase:
+            srt += '&passphrase=' + quote(passphrase, safe='')
+        urls['srt'] = srt
+    if read_yaml_flag('rtsp'):
+        enc = read_yaml_field('rtspEncryption', 'no')
+        if enc != 'strict':
+            urls['rtsp'] = f'rtsp://{user}:{password}@{host}:{_stream_key_port("rtspAddress", "8554")}/{path}'
+        if enc in ('optional', 'strict'):
+            urls['rtsps'] = f'rtsps://{user}:{password}@{host}:{_stream_key_port("rtspsAddress", "8322")}/{path}'
+    return urls
+
+
+def _new_stream_key_password():
+    alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+    return ''.join(secrets.choice(alphabet) for _ in range(24))
+
+
+@app.route('/api/stream-keys')
+@admin_required
+def api_list_stream_keys():
+    group_metadata = load_group_metadata()
+    host = _stream_key_host()
+    keys = []
+    for u in read_yaml_users():
+        if not is_stream_key_user(u):
+            continue
+        label = group_metadata.get(u['user'], '')
+        if label.startswith(STREAM_KEY_LABEL_PREFIX):
+            label = label[len(STREAM_KEY_LABEL_PREFIX):]
+        path = str(u['permissions'][0]['path']).strip('\'"')
+        keys.append({
+            'user': u['user'],
+            'label': label or u['user'],
+            'path': path,
+            'urls': stream_key_urls(path, u['user'], u['pass'], host),
+        })
+    return jsonify({
+        'keys': keys,
+        'rtmp_enabled': read_yaml_flag('rtmp'),
+        'rtmp_encryption': read_yaml_field('rtmpEncryption', 'no'),
+        'public_can_publish': public_access_can_publish(),
+    })
+
+
+@app.route('/api/stream-keys/create', methods=['POST'])
+@admin_required
+def api_create_stream_key():
+    data = request.get_json(silent=True) or {}
+    label = clean_stream_key_label(data.get('label'))
+    path = str(data.get('path', '')).strip().strip('/')
+    if not label:
+        return jsonify({'success': False, 'error': 'A label is required'}), 400
+    path_error = stream_key_path_error(path)
+    if path_error:
+        return jsonify({'success': False, 'error': path_error}), 400
+
+    existing = {u['user'] for u in read_yaml_users()}
+    user = STREAM_KEY_USER_PREFIX + secrets.token_hex(4)
+    while user in existing:
+        user = STREAM_KEY_USER_PREFIX + secrets.token_hex(4)
+    password = _new_stream_key_password()
+
+    with open(CONFIG_FILE, 'r') as f:
+        lines = f.readlines()
+    new_lines = with_auth_user_entry(
+        lines,
+        [f'- user: {user}', f'  pass: "{password}"', '  ips: []', '  permissions:',
+         '  - action: publish', f'    path: {path}'],
+        STREAM_KEY_LABEL_PREFIX + label)
+    if new_lines is None:
+        return jsonify({'success': False, 'error': 'Could not find the authInternalUsers list in mediamtx.yml'}), 500
+    err = _write_config_lines(new_lines)
+    if err:
+        return jsonify({'success': False, 'error': err}), 500
+
+    group_metadata = load_group_metadata()
+    group_metadata[user] = STREAM_KEY_LABEL_PREFIX + label
+    save_group_metadata(group_metadata)
+
+    restarted = _apply_key_change(lambda users: any(u.get('user') == user for u in users))
+    return jsonify({'success': True, 'user': user, 'restarted': restarted})
+
+
+def _find_stream_key(user):
+    for u in read_yaml_users():
+        if u['user'] == user and is_stream_key_user(u):
+            return u
+    return None
+
+
+@app.route('/api/stream-keys/rotate', methods=['POST'])
+@admin_required
+def api_rotate_stream_key():
+    """New password, same user and path. The encoder using the old key is
+    disconnected and refused when it reconnects."""
+    user = str((request.get_json(silent=True) or {}).get('user', ''))
+    key = _find_stream_key(user)
+    if not key:
+        return jsonify({'success': False, 'error': 'Stream key not found'}), 404
+    with open(CONFIG_FILE, 'r') as f:
+        lines = f.readlines()
+    block = _stream_key_block(lines, user)
+    if not block:
+        return jsonify({'success': False, 'error': 'Stream key not found'}), 404
+    password = _new_stream_key_password()
+    for i in range(block[0], block[1]):
+        if lines[i].strip().startswith('pass:'):
+            lines[i] = lines[i][:len(lines[i]) - len(lines[i].lstrip())] + f'pass: "{password}"\n'
+            break
+    else:
+        return jsonify({'success': False, 'error': 'Stream key has no password line'}), 500
+    err = _write_config_lines(lines)
+    if err:
+        return jsonify({'success': False, 'error': err}), 500
+    path = str(key['permissions'][0]['path']).strip('\'"')
+    restarted = _apply_key_change(lambda users: any(u.get('user') == user for u in users), path, settle=1.5)
+    return jsonify({'success': True, 'restarted': restarted})
+
+
+@app.route('/api/stream-keys/revoke', methods=['POST'])
+@admin_required
+def api_revoke_stream_key():
+    user = str((request.get_json(silent=True) or {}).get('user', ''))
+    key = _find_stream_key(user)
+    if not key:
+        return jsonify({'success': False, 'error': 'Stream key not found'}), 404
+    with open(CONFIG_FILE, 'r') as f:
+        lines = f.readlines()
+    block = _stream_key_block(lines, user)
+    if not block:
+        return jsonify({'success': False, 'error': 'Stream key not found'}), 404
+    err = _write_config_lines(lines[:block[0]] + lines[block[1]:])
+    if err:
+        return jsonify({'success': False, 'error': err}), 500
+    group_metadata = load_group_metadata()
+    if group_metadata.pop(user, None) is not None:
+        save_group_metadata(group_metadata)
+    path = str(key['permissions'][0]['path']).strip('\'"')
+    restarted = _apply_key_change(lambda users: all(u.get('user') != user for u in users), path)
+    return jsonify({'success': True, 'restarted': restarted})
+
+# === END STREAM KEYS ===
+
 
 @app.route('/api/mediamtx/users')
 @login_required
@@ -9596,6 +11201,10 @@ def api_get_mediamtx_users():
         if username == 'any' and '127.0.0.1' in ips:
             continue
         
+        # Stream keys are managed on their own tab
+        if is_stream_key_user(user):
+            continue
+
         # Skip hidden teststream viewer (has path: teststream)
         if username == 'any' and ips == [] and user.get('pass', '') == '':
             has_teststream_path = any(p.get('path') == 'teststream' for p in perms)
@@ -9934,16 +11543,18 @@ def save_basic():
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
         
         # Get form values
-        log_level = request.form.get('logLevel')
-        read_timeout = request.form.get('readTimeout')
-        write_timeout = request.form.get('writeTimeout')
+        log_level = config_value(request.form.get('logLevel'), r'error|warn|info|debug', 'Log Level')
+        read_timeout = config_value(request.form.get('readTimeout'), CFG_DURATION, 'Read Timeout')
+        write_timeout = config_value(request.form.get('writeTimeout'), CFG_DURATION, 'Write Timeout')
         
-        # Use sed to update values directly (avoid ruamel.yaml corruption)
-        subprocess.run(['sed', '-i', f's/^logLevel: .*/logLevel: {log_level}/', CONFIG_FILE], check=True)
-        subprocess.run(['sed', '-i', f's/^readTimeout: .*/readTimeout: {read_timeout}/', CONFIG_FILE], check=True)
-        subprocess.run(['sed', '-i', f's/^writeTimeout: .*/writeTimeout: {write_timeout}/', CONFIG_FILE], check=True)
+        # Edit the lines in Python (avoid ruamel.yaml corruption, and never hand a form value to a shell)
+        set_config_line('logLevel:', f'logLevel: {log_level}')
+        set_config_line('readTimeout:', f'readTimeout: {read_timeout}')
+        set_config_line('writeTimeout:', f'writeTimeout: {write_timeout}')
         
         return redirect(f'/?message=Basic settings saved successfully&message_type=success&tab={tab}')
+    except ValueError as e:
+        return redirect(f'/?message={quote(str(e))}&message_type=danger&tab={tab}')
     except Exception as e:
         print(f"ERROR saving basic settings: {e}", flush=True)
         return redirect(f'/?message=Failed to save settings&message_type=danger&tab={tab}')
@@ -9973,6 +11584,24 @@ def save_protocols():
         webrtc_port = request.form.get('webrtcAddress')
         webrtc_encryption = request.form.get('webrtcEncryption')
         webrtc_hosts = request.form.get('webrtcAdditionalHosts', '').strip()
+
+        # Check every value before anything is written: these end up in mediamtx.yml.
+        for label, raw in (('RTSP port', rtsp_port), ('RTSPS port', rtsps_port), ('RTMP port', rtmp_port),
+                           ('RTMPS port', rtmps_port), ('HLS port', hls_port), ('SRT port', srt_port),
+                           ('WebRTC port', webrtc_port)):
+            if raw:
+                config_port(raw, label)
+        if rtsp_transports:
+            rtsp_transports = ','.join(config_value(t, r'udp|multicast|tcp', 'RTSP transport')
+                                       for t in rtsp_transports.split(','))
+        for label, raw in (('RTSP encryption', rtsp_encryption), ('RTMP encryption', rtmp_encryption)):
+            if raw:
+                config_value(raw, r'no|optional|strict', label)
+        if webrtc_encryption:
+            config_value(webrtc_encryption, r'yes|no', 'WebRTC encryption')
+        for label, raw in (('SRT Publish Passphrase', srt_publish), ('SRT Read Passphrase', srt_read)):
+            if _CFG_CONTROL_CHARS.search(raw):
+                raise ValueError(f'{label} cannot contain line breaks or control characters')
         
         # Validate RTSP encryption
         if rtsp_encryption in ['optional', 'strict']:
@@ -10007,22 +11636,17 @@ def save_protocols():
         if srt_read and (len(srt_read) < 10 or len(srt_read) > 79):
             return redirect(f'/?message=SRT Read Passphrase must be 10-79 characters&message_type=danger&tab={tab}')
         
-        # Use sed to update protocol settings directly - only write values that exist in the form
+        # Update protocol settings directly - only write values that exist in the form
         if rtsp_port:
             set_listen_address('rtspAddress', rtsp_port)
         # RTSP transport protocols (list format)
         if rtsp_transports:
             # Convert comma-separated to YAML list format: [tcp] or [udp, tcp] or [udp, multicast, tcp]
             transport_list = '[' + ', '.join(rtsp_transports.split(',')) + ']'
-            result = subprocess.run(['grep', '-c', '^rtspTransports:', CONFIG_FILE], capture_output=True, text=True)
-            if result.stdout.strip() != '0':
-                subprocess.run(['sed', '-i', f's/^rtspTransports: .*/rtspTransports: {transport_list}/', CONFIG_FILE], check=True)
-            else:
-                # Insert after rtspAddress line
-                subprocess.run(['sed', '-i', f'/^rtspAddress:/a rtspTransports: {transport_list}', CONFIG_FILE], check=True)
+            set_config_line('rtspTransports:', f'rtspTransports: {transport_list}', insert_after='rtspAddress:')
         # RTSP/RTMP encryption need quotes - they take string values ("no", "optional", "strict")
         if rtsp_encryption and rtsp_encryption in ['no', 'optional', 'strict']:
-            subprocess.run(['sed', '-i', f's/^rtspEncryption: .*/rtspEncryption: "{rtsp_encryption}"/', CONFIG_FILE], check=True)
+            set_config_line('rtspEncryption:', f'rtspEncryption: "{rtsp_encryption}"')
         if rtsps_port:
             set_listen_address('rtspsAddress', rtsps_port)
         if rtmp_port:
@@ -10030,7 +11654,7 @@ def save_protocols():
         if rtmps_port:
             set_listen_address('rtmpsAddress', rtmps_port)
         if rtmp_encryption and rtmp_encryption in ['no', 'optional', 'strict']:
-            subprocess.run(['sed', '-i', f's/^rtmpEncryption: .*/rtmpEncryption: "{rtmp_encryption}"/', CONFIG_FILE], check=True)
+            set_config_line('rtmpEncryption:', f'rtmpEncryption: "{rtmp_encryption}"')
         if hls_port:
             set_listen_address('hlsAddress', hls_port)
         if srt_port:
@@ -10040,71 +11664,59 @@ def save_protocols():
         # webrtcEncryption is a real YAML bool here, unlike rtsp/rtmp which take
         # quoted "no"/"optional"/"strict" strings.
         if webrtc_encryption in ['yes', 'no']:
-            subprocess.run(['sed', '-i', f's/^webrtcEncryption: .*/webrtcEncryption: {webrtc_encryption}/', CONFIG_FILE], check=True)
+            set_config_line('webrtcEncryption:', f'webrtcEncryption: {webrtc_encryption}')
         if webrtc_cert_adopted:
             adopted_cert, adopted_key = webrtc_cert_adopted
             set_scalar_field('webrtcServerCert', adopted_cert, after_field='webrtcEncryption')
             set_scalar_field('webrtcServerKey', adopted_key, after_field='webrtcEncryption')
-        # webrtcAdditionalHosts is a YAML list. Sanitise before it reaches sed:
-        # only hostname/IP characters survive, so a stray quote or slash can't
-        # break out of the expression and corrupt the config.
+        # webrtcAdditionalHosts is a YAML list. Sanitise it: only hostname/IP
+        # characters survive, so a stray quote or slash can't corrupt the config.
         if webrtc_hosts is not None:
             cleaned = [re.sub(r'[^A-Za-z0-9._:-]', '', h.strip()) for h in webrtc_hosts.split(',')]
             cleaned = [h for h in cleaned if h]
             host_list = '[' + ', '.join(f"'{h}'" for h in cleaned) + ']'
-            result = subprocess.run(['grep', '-c', '^webrtcAdditionalHosts:', CONFIG_FILE], capture_output=True, text=True)
-            if result.stdout.strip() != '0':
-                subprocess.run(['sed', '-i', f's/^webrtcAdditionalHosts: .*/webrtcAdditionalHosts: {host_list}/', CONFIG_FILE], check=True)
-            elif cleaned:
-                subprocess.run(['sed', '-i', f'/^webrtcAddress:/a webrtcAdditionalHosts: {host_list}', CONFIG_FILE], check=True)
-        
-        # Handle SRT passphrases - use sed to update, insert if line doesn't exist
-        if srt_publish:
-            # Try to replace existing line
-            result = subprocess.run(['grep', '-q', '^  srtPublishPassphrase:', CONFIG_FILE])
-            if result.returncode == 0:
-                subprocess.run(['sed', '-i', f's/^  srtPublishPassphrase:.*/  srtPublishPassphrase: {srt_publish}/', CONFIG_FILE], check=True)
+            if cleaned:
+                set_config_line('webrtcAdditionalHosts:', f'webrtcAdditionalHosts: {host_list}', insert_after='webrtcAddress:')
             else:
-                subprocess.run(['sed', '-i', f'/^  overridePublisher:/a\\  srtPublishPassphrase: {srt_publish}', CONFIG_FILE], check=True)
+                set_config_line('webrtcAdditionalHosts:', f'webrtcAdditionalHosts: {host_list}')
+        
+        # Handle SRT passphrases - update the line, insert it if it doesn't exist.
+        # An empty passphrase clears the value but keeps the line.
+        if srt_publish:
+            set_config_line('  srtPublishPassphrase:', f'  srtPublishPassphrase: {srt_publish}', insert_after='  overridePublisher:')
         else:
-            # Clear value but keep the line
-            result = subprocess.run(['grep', '-q', '^  srtPublishPassphrase:', CONFIG_FILE])
-            if result.returncode == 0:
-                subprocess.run(['sed', '-i', 's/^  srtPublishPassphrase:.*/  srtPublishPassphrase:/', CONFIG_FILE], check=True)
+            set_config_line('  srtPublishPassphrase:', '  srtPublishPassphrase:')
         
         if srt_read:
-            result = subprocess.run(['grep', '-q', '^  srtReadPassphrase:', CONFIG_FILE])
-            if result.returncode == 0:
-                subprocess.run(['sed', '-i', f's/^  srtReadPassphrase:.*/  srtReadPassphrase: {srt_read}/', CONFIG_FILE], check=True)
-            else:
-                subprocess.run(['sed', '-i', f'/^  maxReaders:/a\\  srtReadPassphrase: {srt_read}', CONFIG_FILE], check=True)
+            set_config_line('  srtReadPassphrase:', f'  srtReadPassphrase: {srt_read}', insert_after='  maxReaders:')
         else:
-            result = subprocess.run(['grep', '-q', '^  srtReadPassphrase:', CONFIG_FILE])
-            if result.returncode == 0:
-                subprocess.run(['sed', '-i', 's/^  srtReadPassphrase:.*/  srtReadPassphrase:/', CONFIG_FILE], check=True)
+            set_config_line('  srtReadPassphrase:', '  srtReadPassphrase:')
         
-        # Auto-manage UFW for port changes and encryption
-        try:
-            # Ensure protocol ports are open in UFW
-            if rtsp_port:
-                subprocess.run(['sudo', 'ufw', 'allow', f'{rtsp_port}/tcp'], capture_output=True, timeout=10)
-            if rtsps_port and rtsp_encryption in ['optional', 'strict']:
-                subprocess.run(['sudo', 'ufw', 'allow', f'{rtsps_port}/tcp'], capture_output=True, timeout=10)
-            if rtmp_port:
-                subprocess.run(['sudo', 'ufw', 'allow', f'{rtmp_port}/tcp'], capture_output=True, timeout=10)
-            if rtmps_port and rtmp_encryption in ['optional', 'strict']:
-                subprocess.run(['sudo', 'ufw', 'allow', f'{rtmps_port}/tcp'], capture_output=True, timeout=10)
-            if hls_port:
-                subprocess.run(['sudo', 'ufw', 'allow', f'{hls_port}/tcp'], capture_output=True, timeout=10)
-            if srt_port:
-                subprocess.run(['sudo', 'ufw', 'allow', f'{srt_port}/udp'], capture_output=True, timeout=10)
-            print("✓ UFW rules updated for protocol ports", flush=True)
-        except Exception as e:
-            print(f"WARNING: UFW update failed: {e}", flush=True)
-        
+        # Firewall: open what the saved settings listen on. RTMP is handled as a
+        # pair so RTMPS is opened with "optional"/"strict" and closed with "no".
+        # HLS is skipped when bound to loopback: infra-TAK serves it through Caddy
+        # and its port must stay closed.
+        fw_changes = []
+        if rtsp_port:
+            fw_changes.append(('allow', rtsp_port, 'tcp'))
+        if rtsps_port and rtsp_encryption in ['optional', 'strict']:
+            fw_changes.append(('allow', rtsps_port, 'tcp'))
+        if rtmp_port or rtmps_port or rtmp_encryption:
+            fw_changes += rtmp_firewall_changes(
+                read_yaml_flag('rtmp'),
+                rtmp_encryption or read_yaml_field('rtmpEncryption', 'no'),
+                rtmp_port, rtmps_port)
+        if hls_port and not is_hls_localhost_bound():
+            fw_changes.append(('allow', hls_port, 'tcp'))
+        if srt_port:
+            fw_changes.append(('allow', srt_port, 'udp'))
+        fw_warning = firewall_warning(fw_apply(fw_changes))
+
         # Restart MediaMTX
         mtx_restart_checked()
         time.sleep(3)
+        if fw_warning:
+            return redirect(f'/?message={quote("Protocol settings saved and MediaMTX restarted. " + fw_warning)}&message_type=danger&tab={tab}')
         return redirect(f'/?message=Protocol settings saved and MediaMTX restarted successfully!&message_type=success&tab={tab}')
         
     except Exception as e:
@@ -10119,14 +11731,15 @@ def save_hls():
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
 
-        hls_variant = request.form.get('hlsVariant', 'mpegts')
-        hls_segment_count = request.form.get('hlsSegmentCount', '7')
-        hls_segment_duration = request.form.get('hlsSegmentDuration', '1s')
-        hls_part_duration = request.form.get('hlsPartDuration', '200ms')
-        hls_segment_max_size = request.form.get('hlsSegmentMaxSize', '50M')
-        hls_always_remux = request.form.get('hlsAlwaysRemux', 'no')
-        hls_muxer_close_after = request.form.get('hlsMuxerCloseAfter', '60s')
-        write_queue_size = request.form.get('writeQueueSize', '512')
+        # Every value is checked here, before anything is written to mediamtx.yml.
+        hls_variant = config_value(request.form.get('hlsVariant', 'mpegts'), r'mpegts|fmp4|lowLatency', 'HLS Variant')
+        hls_segment_count = config_value(request.form.get('hlsSegmentCount', '7'), CFG_INT, 'Segment Count')
+        hls_segment_duration = config_value(request.form.get('hlsSegmentDuration', '1s'), CFG_DURATION, 'Segment Duration')
+        hls_part_duration = config_value(request.form.get('hlsPartDuration', '200ms'), CFG_DURATION, 'Part Duration')
+        hls_segment_max_size = config_value(request.form.get('hlsSegmentMaxSize', '50M'), CFG_SIZE, 'Segment Max Size')
+        hls_always_remux = config_value(request.form.get('hlsAlwaysRemux', 'no'), r'yes|no', 'Always Remux')
+        hls_muxer_close_after = config_value(request.form.get('hlsMuxerCloseAfter', '60s'), CFG_DURATION, 'Muxer Close After')
+        write_queue_size = config_value(request.form.get('writeQueueSize', '512'), CFG_INT, 'Write Queue Size')
 
         # MediaMTX hard-requires >=7 segments for Low-Latency HLS. Below that the
         # muxer is created then instantly destroyed ("Low-Latency HLS requires at
@@ -10153,24 +11766,19 @@ def save_hls():
         }
 
         for field_name, value in fields.items():
-            result = subprocess.run(['grep', '-c', f'^{field_name}:', CONFIG_FILE], capture_output=True, text=True)
-            if result.stdout.strip() != '0':
-                subprocess.run(['sed', '-i', f's/^{field_name}: .*/{field_name}: {value}/', CONFIG_FILE], check=True)
-            else:
-                subprocess.run(['sed', '-i', f'/^hls:/a {field_name}: {value}', CONFIG_FILE], check=True)
+            set_config_line(f'{field_name}:', f'{field_name}: {value}', insert_after='hls:')
 
         demux_enabled = request.form.get('rtspDemuxMpegts') == 'true'
         demux_value = 'true' if demux_enabled else 'false'
 
-        has_path_defaults = subprocess.run(['grep', '-q', '^pathDefaults:', CONFIG_FILE], capture_output=True)
-        has_demux_field = subprocess.run(['grep', '-q', '^  rtspDemuxMpegts:', CONFIG_FILE], capture_output=True)
-
-        if has_demux_field.returncode == 0:
-            subprocess.run(['sed', '-i', f's/^  rtspDemuxMpegts:.*/  rtspDemuxMpegts: {demux_value}/', CONFIG_FILE], check=True)
-        elif has_path_defaults.returncode == 0:
-            subprocess.run(['sed', '-i', f'/^pathDefaults:/a\\  rtspDemuxMpegts: {demux_value}', CONFIG_FILE], check=True)
-        else:
-            subprocess.run(['sed', '-i', f'/^paths:/i pathDefaults:\\n  rtspDemuxMpegts: {demux_value}\\n', CONFIG_FILE], check=True)
+        demux_line = f'  rtspDemuxMpegts: {demux_value}'
+        installed_mtx = mtx_binary_version()
+        if installed_mtx is not None and installed_mtx < RTSP_DEMUX_MIN_VERSION:
+            # MediaMTX before v1.17.0 refuses the key ("unknown field") and would not start (ops #1316)
+            print(f"INFO: MediaMTX {'.'.join(map(str, installed_mtx))} has no rtspDemuxMpegts; not writing it", flush=True)
+        elif not set_config_line('  rtspDemuxMpegts:', demux_line, insert_after='pathDefaults:'):
+            # No pathDefaults block yet: add one in front of `paths:`
+            set_config_line(None, ['pathDefaults:', demux_line, ''], insert_before='paths:')
 
         mtx_restart_checked()
         time.sleep(3)
@@ -10190,6 +11798,42 @@ def get_yaml():
     except Exception as e:
         return f"Error reading YAML: {str(e)}", 500
 
+def mediamtx_122_config_warnings(config):
+    """Warnings for path settings that MediaMTX 1.22.0 and newer refuse at start (ops #1648).
+
+    Seen on a 1.22.0 box: a `sourceRedirect` or `fallback` that carries `user:password@`, and a
+    redirect whose scheme is not lowercase (`RTSP://...`). MediaMTX stops with an error; the
+    editor's Upgrade rolls back by itself in that case. The save still goes through (older
+    MediaMTX accepts these values); this only tells the operator before the next upgrade.
+    Returns a list of short sentences, empty when nothing is found. Never raises.
+    """
+    warnings = []
+    try:
+        sections = []
+        if isinstance(config, dict):
+            if isinstance(config.get('pathDefaults'), dict):
+                sections.append(('pathDefaults', config['pathDefaults']))
+            if isinstance(config.get('paths'), dict):
+                sections.extend((str(name), conf) for name, conf in config['paths'].items()
+                                if isinstance(conf, dict))
+        for label, conf in sections:
+            for key in ('sourceRedirect', 'fallback'):
+                value = conf.get(key)
+                if not isinstance(value, str) or '://' not in value:
+                    continue
+                scheme, rest = value.split('://', 1)
+                netloc = rest.split('/', 1)[0].split('?', 1)[0]
+                if '@' in netloc:
+                    warnings.append(f'{label}: {key} has a user name or password in it. '
+                                    'MediaMTX 1.22.0 and newer refuse to start with this.')
+                if scheme != scheme.lower():
+                    warnings.append(f'{label}: {key} has an upper case scheme ({scheme}://). '
+                                    'MediaMTX 1.22.0 and newer refuse to start with this; write it in lower case.')
+    except Exception:
+        return []
+    return warnings
+
+
 @app.route('/save_yaml', methods=['POST'])
 @admin_required
 def save_yaml():
@@ -10199,8 +11843,8 @@ def save_yaml():
     try:
         # Validate YAML
         from io import StringIO
-        yaml.load(StringIO(yaml_content))
-        
+        parsed = yaml.load(StringIO(yaml_content))
+
         # Create backup
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
@@ -10208,22 +11852,30 @@ def save_yaml():
         # Save new content (preserves all comments and formatting)
         with open(CONFIG_FILE, 'w') as f:
             f.write(yaml_content)
-        
+
+        warnings = mediamtx_122_config_warnings(parsed)
+        if warnings:
+            text = 'YAML saved, but ' + ' '.join(warnings)
+            return redirect(f'/?message={quote(text)}&message_type=warning&tab={tab}')
         return redirect(f'/?message=YAML saved successfully&message_type=success&tab={tab}')
     except Exception as e:
-        return redirect(f'/?message=Invalid YAML syntax: {str(e)}&message_type=danger&tab={tab}')
+        return redirect(f'/?message=Invalid YAML syntax: {quote(str(e))}&message_type=danger&tab={tab}')
 
 @app.route('/validate_yaml', methods=['POST'])
 @login_required
 def validate_yaml():
     yaml_content = request.form.get('yaml_content')
-    
+
     try:
         from io import StringIO
-        yaml.load(StringIO(yaml_content))
+        parsed = yaml.load(StringIO(yaml_content))
+        warnings = mediamtx_122_config_warnings(parsed)
+        if warnings:
+            text = 'YAML syntax is valid, but ' + ' '.join(warnings)
+            return redirect(f'/?message={quote(text)}&message_type=warning&tab=advanced')
         return redirect('/?message=YAML syntax is valid ✓&message_type=success&tab=advanced')
     except Exception as e:
-        return redirect(f'/?message=Invalid YAML syntax: {str(e)}&message_type=danger&tab=advanced')
+        return redirect(f'/?message=Invalid YAML syntax: {quote(str(e))}&message_type=danger&tab=advanced')
 
 @app.route('/service/<action>', methods=['POST'])
 @admin_required
@@ -10367,15 +12019,18 @@ if not os.path.exists(TEST_VIDEO_DIR):
 @app.route('/api/test/upload', methods=['POST'])
 @login_required
 def upload_test_video():
-    """Upload test video"""
+    """Upload test video (admin only)"""
+    if session.get('role') != 'admin':
+        return jsonify({'success': False, 'error': 'Admin privileges required'}), 403
     if 'test_file' not in request.files:
         return jsonify({'success': False, 'error': 'No file'}), 400
     file = request.files['test_file']
     if file.filename == '':
         return jsonify({'success': False, 'error': 'No file selected'}), 400
-    if not file.filename.endswith('.ts'):
+    # Never use the client's raw name: it can carry path parts like ../
+    filename = secure_filename(file.filename)
+    if not filename.endswith('.ts') or filename == '.ts':
         return jsonify({'success': False, 'error': 'Only .ts files'}), 400
-    filename = file.filename
     filepath = os.path.join(TEST_VIDEO_DIR, filename)
     try:
         file.save(filepath)
@@ -10404,7 +12059,12 @@ def list_test_files():
 @app.route('/api/test/delete/<filename>', methods=['POST'])
 @login_required
 def delete_test_file(filename):
-    """Delete test file"""
+    """Delete test file (admin only)"""
+    if session.get('role') != 'admin':
+        return jsonify({'success': False, 'error': 'Admin privileges required'}), 403
+    # Same cleaning as upload: a name that changes when cleaned is not one of ours
+    if secure_filename(filename) != filename:
+        return jsonify({'success': False, 'error': 'Invalid file name'}), 400
     try:
         # Protect truck_60.ts - required for upgrade verification tests
         if filename == 'truck_60.ts':
@@ -10421,7 +12081,11 @@ def delete_test_file(filename):
 @app.route('/api/test/optimize/<filename>', methods=['POST'])
 @login_required
 def optimize_test_file(filename):
-    """Optimize test file with FFmpeg for better compatibility"""
+    """Optimize test file with FFmpeg for better compatibility (admin only)"""
+    if session.get('role') != 'admin':
+        return jsonify({'success': False, 'error': 'Admin privileges required'}), 403
+    if secure_filename(filename) != filename:
+        return jsonify({'success': False, 'error': 'Invalid file name'}), 400
     try:
         input_path = os.path.join(TEST_VIDEO_DIR, filename)
         if not os.path.exists(input_path) or not filename.endswith('.ts'):
@@ -11227,32 +12891,42 @@ def find_auth_users_section(lines):
     return (key, end, 2 if item_indent is None else item_indent)
 
 
-def insert_auth_user_entry(entry, comment=None):
-    """Append one user to authInternalUsers in the file's own layout.
+def with_auth_user_entry(lines, entry, comment=None):
+    """`lines` with one user appended to authInternalUsers in the file's own layout,
+    or None if there is no block authInternalUsers list to add to.
 
     `entry` is the user written for column 0 (`- user: x`, `  pass: ...`); it is
-    shifted to the existing entries' indent. Returns False if there is no block
-    authInternalUsers list to add to.
+    shifted to the existing entries' indent.
     """
-    with open(CONFIG_FILE, 'r') as f:
-        lines = f.readlines()
+    lines = list(lines)
     section = find_auth_users_section(lines)
     if not section:
-        return False
+        return None
     key, end, indent = section
     value = lines[key].split(':', 1)[1].split('#', 1)[0].strip()
     if value == '[]':
         lines[key] = 'authInternalUsers:\n'
     elif value:
-        return False
+        return None
     pad = ' ' * indent
     block = [f"{pad}# {comment}\n"] if comment else []
     block += [f"{pad}{ln}\n" for ln in entry]
     if end > 0 and not lines[end - 1].endswith('\n'):
         lines[end - 1] += '\n'
     lines[end:end] = block
+    return lines
+
+
+def insert_auth_user_entry(entry, comment=None):
+    """Append one user to authInternalUsers in mediamtx.yml. Returns False if there
+    is no block authInternalUsers list to add to."""
+    with open(CONFIG_FILE, 'r') as f:
+        lines = f.readlines()
+    new_lines = with_auth_user_entry(lines, entry, comment)
+    if new_lines is None:
+        return False
     with open(CONFIG_FILE, 'w') as f:
-        f.writelines(lines)
+        f.writelines(new_lines)
     return True
 
 
@@ -11624,7 +13298,7 @@ def toggle_protocol():
             return jsonify({'success': False, 'error': 'Invalid protocol'}), 400
         
         value = 'yes' if enabled else 'no'
-        subprocess.run(['sed', '-i', f's/^{protocol}: .*/{protocol}: {value}/', CONFIG_FILE], check=True)
+        set_config_line(f'{protocol}:', f'{protocol}: {value}')
 
         # NB: this used to auto-pin webrtcAddress to `127.0.0.1:<port>` on
         # every WebRTC-on toggle, to keep :8887 off the public interface.
@@ -11635,14 +13309,13 @@ def toggle_protocol():
         # for everyone (whep_negotiate()'s proxy hop would time out/refuse).
         # The "don't expose signalling publicly" goal is already met by
         # publishing the container's bind-all webrtcAddress port as
-        # 127.0.0.1:<port>:<port> in docker-compose.yml (host-loopback-only).
-        # webrtcAddress itself
+        # 127.0.0.1:<port>:<port> in docker-compose.yml (host-loopback-only) -
+        # see project_ksu_ebee_watch_ui_hls_whep memory. webrtcAddress itself
         # must stay bind-all (":<port>") for that publish to work at all.
 
-        # Auto-manage UFW for protocol ports
+        # Auto-manage the firewall for protocol ports
         protocol_ports = {
             'rtsp': [('8554', 'tcp')],
-            'rtmp': [('1935', 'tcp')],
             'hls': [('8888', 'tcp')],
             'srt': [('8890', 'udp')],
             # 8189/udp only. WHEP signalling is proxied via /whep/<stream> and
@@ -11655,23 +13328,25 @@ def toggle_protocol():
             'webrtc': [('8189', 'udp')],
         }
         
-        if protocol in protocol_ports:
-            try:
-                for port, proto in protocol_ports[protocol]:
-                    if enabled:
-                        subprocess.run(['sudo', 'ufw', 'allow', f'{port}/{proto}'], capture_output=True, timeout=10)
-                        print(f"✓ UFW rule created: allow {port}/{proto} ({protocol.upper()})", flush=True)
-                    else:
-                        subprocess.run(['sudo', 'ufw', 'delete', 'allow', f'{port}/{proto}'], capture_output=True, timeout=10)
-                        print(f"✓ UFW rule removed: {port}/{proto} ({protocol.upper()})", flush=True)
-            except:
-                pass
-        
+        if protocol == 'rtmp':
+            # Configured ports, and RTMPS alongside RTMP when encryption is on.
+            fw_changes = rtmp_firewall_changes(enabled, read_yaml_field('rtmpEncryption', 'no'))
+        elif protocol == 'hls':
+            # Loopback-bound HLS is served through Caddy; its port stays closed.
+            fw_changes = [] if is_hls_localhost_bound() else [
+                ('allow' if enabled else 'delete', _listen_port('hlsAddress', '8888'), 'tcp')]
+        else:
+            fw_changes = [('allow' if enabled else 'delete', port, proto)
+                          for port, proto in protocol_ports.get(protocol, [])]
+        fw_warning = firewall_warning(fw_apply(fw_changes))
+
         mtx_restart_checked()
         time.sleep(3)
         
         message = f'{protocol.upper()} {"enabled" if enabled else "disabled"}'
-        return jsonify({'success': True, 'enabled': enabled, 'message': message})
+        if fw_warning:
+            message += '\n\n' + fw_warning
+        return jsonify({'success': True, 'enabled': enabled, 'message': message, 'firewall_warning': fw_warning})
             
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -12221,6 +13896,20 @@ def api_update_channel():
     return jsonify({'success': True, 'channel': get_update_channel()})
 
 
+def parse_editor_version(v):
+    """Sortable tuple for a web editor version such as 'v2.1.21' or 'v2.1.21-dev'; None if unreadable.
+    The last number is 0 for a "-dev" build and 1 for the release, so 2.1.21-dev < 2.1.21 < 2.1.22-dev."""
+    m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)(-dev)?', (v or '').strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1)
+
+
+def raw_url_for_ref(ref, path='config-editor/mediamtx_config_editor.py'):
+    """Raw GitHub URL of a file at a branch or a release tag."""
+    return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{ref}/{path}"
+
+
 def _check_dev_update(ctx):
     """Dev channel: is the dev branch tip newer than the dev build we last pulled?
 
@@ -12272,33 +13961,20 @@ def check_for_update():
         if get_update_channel() == 'dev':
             return _check_dev_update(ctx)
 
-        req = urllib.request.Request(GITHUB_API_URL, headers={
-            'Accept': 'application/vnd.github.v3+json',
-            'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION
-        })
-        
-        with urllib.request.urlopen(req, timeout=10, context=ctx) as response:
-            data = json.loads(response.read().decode())
+        data, gh_info = github_latest_release(GITHUB_REPO, ctx)
         
         remote_version = data.get('tag_name', '')
         release_notes = data.get('body', 'No release notes provided.')
         published_at = data.get('published_at', '')
         html_url = data.get('html_url', '')
         
-        # Compare versions (strip 'v' prefix for comparison)
-        local_ver = CURRENT_VERSION.lstrip('v')
-        remote_ver = remote_version.lstrip('v')
-        
-        # Simple version comparison using tuple of ints
-        def parse_version(v):
-            try:
-                parts = v.split('.')
-                return tuple(int(p) for p in parts)
-            except:
-                return (0, 0, 0)
-        
-        update_available = parse_version(remote_ver) > parse_version(local_ver)
-        
+        # Compare versions. A "-dev" build sorts just before its own release, and a tag we cannot
+        # read is never offered (ops #1316: "v2.1.21-dev" used to read as 0.0.0, so every release
+        # looked like an update).
+        remote_parsed = parse_editor_version(remote_version)
+        update_available = (remote_parsed is not None
+                            and remote_parsed > (parse_editor_version(CURRENT_VERSION) or (0, 0, 0, 0)))
+
         return jsonify({
             'success': True,
             'channel': 'main',
@@ -12307,7 +13983,10 @@ def check_for_update():
             'update_available': update_available,
             'release_notes': release_notes,
             'published_at': published_at,
-            'html_url': html_url
+            'html_url': html_url,
+            'checked_at': gh_info['checked_at'],
+            'stale': gh_info['stale'],
+            'notice': gh_info['notice']
         })
     except Exception as e:
         return jsonify({
@@ -12411,24 +14090,55 @@ def apply_update():
         
         webeditor_file = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'
         backup_file = webeditor_file + f'.backup_{datetime.now().strftime("%Y%m%d_%H%M%S")}'
-        temp_file = '/tmp/mediamtx_config_editor_update.py'
-        
-        # Step 1: Download new version to temp file (from the active channel's branch)
-        req = urllib.request.Request(raw_url_for_channel(get_update_channel()), headers={
+        # Written beside the live file, so the final rename is on one filesystem and atomic
+        temp_file = webeditor_file + '.new'
+
+        # Step 0: which copy to pull. The dev channel follows the dev branch tip. The main channel
+        # is the newest RELEASE, fetched by its tag: the tip of main can hold work after the release
+        # (ops #1316).
+        channel = get_update_channel()
+        if channel == 'main':
+            release, _gh_info = github_latest_release(GITHUB_REPO, ctx)
+            ref = release.get('tag_name', '')
+            ref_version = parse_editor_version(ref)
+            if ref_version is None or ref_version[3] != 1:
+                return jsonify({'success': False, 'error':
+                                f'GitHub named "{ref}" as the newest release, which is not a version number '
+                                'this editor can install. Nothing was changed.'}), 400
+            if ref_version <= (parse_editor_version(CURRENT_VERSION) or (0, 0, 0, 0)):
+                return jsonify({'success': False, 'error':
+                                f'The newest release is {ref}, which is not newer than this editor '
+                                f'({CURRENT_VERSION}). Nothing was changed.'}), 400
+        else:
+            ref = channel
+        source_url = raw_url_for_ref(ref)
+
+        # Step 1: Download the new version
+        req = urllib.request.Request(source_url, headers={
             'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION
         })
-        
+
         with urllib.request.urlopen(req, timeout=30, context=ctx) as response:
             new_code = response.read()
-        
+
         if len(new_code) < 1000:
             return jsonify({'success': False, 'error': 'Downloaded file too small, aborting (possible download error)'}), 400
-        
-        # Step 2: Verify it contains a version string (sanity check)
-        new_code_str = new_code.decode('utf-8')
+
+        # Step 2: Verify it contains a version string and is Python that compiles (sanity check)
+        try:
+            new_code_str = new_code.decode('utf-8')
+        except UnicodeDecodeError:
+            return jsonify({'success': False, 'error': 'Downloaded file is not text, aborting. Nothing was changed.'}), 400
         if 'CURRENT_VERSION' not in new_code_str:
             return jsonify({'success': False, 'error': 'Downloaded file does not appear to be a valid web editor'}), 400
-        
+        try:
+            compile(new_code_str, 'mediamtx_config_editor.py', 'exec')
+        except (SyntaxError, ValueError) as ce:
+            # The reason goes to the log, not to the page (CodeQL py/stack-trace-exposure, ops #1316)
+            print(f"WARNING: editor update refused, the downloaded file does not compile: {ce}", flush=True)
+            return jsonify({'success': False, 'error':
+                            'Downloaded file does not compile. Nothing was changed. The reason is in the editor log.'}), 400
+
         # Extract new version for response
         new_version = 'unknown'
         for line in new_code_str.split('\n'):
@@ -12439,22 +14149,29 @@ def apply_update():
                     pass
                 break
         
-        # Step 3: Write to temp file first
-        with open(temp_file, 'wb') as f:
-            f.write(new_code)
-        
-        # Step 4: Backup current version, and the MediaMTX config with it: the
-        # new version's startup auto-patches may edit mediamtx.yml.
-        if os.path.exists(webeditor_file):
-            shutil.copy2(webeditor_file, backup_file)
-        config_backup = backup_config_file(f'updating the web editor to {new_version}')
+        # Step 3: Write to temp file first (beside the live file, flushed to disk)
+        try:
+            with open(temp_file, 'wb') as f:
+                f.write(new_code)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(temp_file, 0o644)
 
-        # Step 5: Replace with new version
-        shutil.copy2(temp_file, webeditor_file)
-        os.chmod(webeditor_file, 0o644)
-        
-        # Step 6: Clean up temp file
-        os.remove(temp_file)
+            # Step 4: Backup current version, and the MediaMTX config with it: the
+            # new version's startup auto-patches may edit mediamtx.yml.
+            if os.path.exists(webeditor_file):
+                shutil.copy2(webeditor_file, backup_file)
+            config_backup = backup_config_file(f'updating the web editor to {new_version}')
+
+            # Step 5: Replace with new version in one rename: the live file is the old one or the
+            # new one, never half of either
+            os.replace(temp_file, webeditor_file)
+        finally:
+            # Step 6: Clean up temp file (already gone after a good rename)
+            try:
+                os.remove(temp_file)
+            except OSError:
+                pass
 
         # Step 6b: On dev channel, record the pulled file's hash as the baseline so
         # the dashboard reads "up to date" until the dev branch actually moves again
@@ -12467,8 +14184,7 @@ def apply_update():
         # only fetches the editor file, but the KLV feature needs klv-to-cot.py present;
         # without this, boxes that self-update (vs re-run the installer) would lack it.
         try:
-            sidecar_url = (f"https://raw.githubusercontent.com/{GITHUB_REPO}/"
-                           f"{get_update_channel()}/config-editor/klv-to-cot.py")
+            sidecar_url = raw_url_for_ref(ref, 'config-editor/klv-to-cot.py')
             sreq = urllib.request.Request(sidecar_url, headers={
                 'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION})
             with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
@@ -12517,6 +14233,313 @@ def apply_update():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 # === END UPDATE ENDPOINTS ===
+
+# === PYTHON VENV REFRESH (ops #1030, ops #1129) ===
+# The console's Update only replaces this file (and the KLV sidecar), never the venv. So a box that
+# updates through the console keeps the Python packages it was installed with, and the library fixes
+# (urllib3, requests, certifi) never reach it. The new file fixes that itself when it starts: it
+# builds a second venv beside the old one, checks it, swaps it in and restarts the service once.
+# If any step fails the old venv stays, the editor keeps running, and the failure is written to
+# VENV_REFRESH_STATE (retried after a day, not on every start).
+# It runs in two cases:
+#   * the venv is on Python below 3.10 (Rocky/RHEL 9 installed before ops #1030): the new venv is
+#     built from python3.12, which dnf installs. The pinned urllib3 2.8.0 needs 3.10 or newer.
+#   * the venv's packages are not the ones in VENV_PINS (any standalone box, Ubuntu too): the new
+#     venv is built from the Python this venv already runs on (it is 3.10 or newer, and on Rocky 9 it
+#     is python3.12, not the system python3 3.9). It falls back to the system python3 if that file is gone.
+# It only acts on the standalone install: running from /opt/mediamtx-webeditor/venv, as root.
+# infra-TAK runs the editor on the system python3 with its own account, so this skips there.
+VENV_DIR = '/opt/mediamtx-webeditor/venv'
+VENV_PREV_DIR = '/opt/mediamtx-webeditor/venv.prev'
+VENV_NEW_DIR = '/opt/mediamtx-webeditor/venv.new'
+VENV_REFRESH_STATE = '/opt/mediamtx-webeditor/venv_refresh.json'
+VENV_REFRESH_MIN_PYTHON = (3, 10)
+VENV_REFRESH_RETRY_SECONDS = 24 * 3600
+# The versions in config-editor/requirements.txt. They live here too because a console update
+# brings only this file. A test fails when the two lists differ, so bump both together.
+VENV_PINS = {
+    'flask': '3.1.3',
+    'jinja2': '3.1.6',
+    'markupsafe': '3.0.4',
+    'werkzeug': '3.1.9',
+    'blinker': '1.9.0',
+    'certifi': '2026.11.20',
+    'charset-normalizer': '3.5.3',
+    'click': '8.5.1',
+    'idna': '3.20',
+    'itsdangerous': '2.2.0',
+    'requests': '2.34.2',
+    'ruamel.yaml': '0.19.1',
+    'urllib3': '2.8.0',
+}
+
+
+def venv_stale_packages(installed=None, pins=None):
+    """Names of the pinned packages this process has in another version (or not at all)."""
+    pins = VENV_PINS if pins is None else pins
+    if installed is None:
+        from importlib import metadata
+        installed = {}
+        for name in pins:
+            try:
+                installed[name] = metadata.version(name)
+            except Exception:
+                installed[name] = None
+    return sorted(n for n, v in pins.items() if installed.get(n) != v)
+
+
+def venv_refresh_needed(prefix=None, version_info=None, euid=None, have_dnf=None, state=None, now=None,
+                        installed=None):
+    """True when this process runs from the standalone install's venv and either its Python is older
+    than 3.10 (Rocky 9, dnf can supply python3.12) or its packages are not the pinned versions."""
+    import sys
+    prefix = sys.prefix if prefix is None else prefix
+    version_info = sys.version_info if version_info is None else version_info
+    euid = os.geteuid() if euid is None else euid
+    have_dnf = (shutil.which('dnf') is not None) if have_dnf is None else have_dnf
+    now = time.time() if now is None else now
+    if os.path.realpath(prefix) != os.path.realpath(VENV_DIR):
+        return False
+    if euid != 0:
+        return False
+    if tuple(version_info[:2]) < VENV_REFRESH_MIN_PYTHON:
+        # Only dnf can bring a newer Python. Without it the pins cannot be installed here at all.
+        if not have_dnf:
+            return False
+    elif not venv_stale_packages(installed):
+        return False
+    if state is None:
+        try:
+            with open(VENV_REFRESH_STATE) as f:
+                state = json.load(f)
+        except Exception:
+            state = {}
+    if state.get('status') == 'failed' and now - float(state.get('time', 0)) < VENV_REFRESH_RETRY_SECONDS:
+        return False
+    # A rebuild that finished for this version and still shows other packages must not loop on every start.
+    # 'skipped' is the same for a start that found nothing to rebuild (ops #1601).
+    if state.get('status') in ('done', 'skipped') and state.get('version') == CURRENT_VERSION \
+            and tuple(version_info[:2]) >= VENV_REFRESH_MIN_PYTHON:
+        return False
+    return True
+
+
+def _venv_refresh_write_state(status, message, version=None):
+    try:
+        with open(VENV_REFRESH_STATE, 'w') as f:
+            json.dump({'status': status, 'message': message, 'time': time.time(),
+                       'version': version or CURRENT_VERSION}, f)
+    except Exception:
+        pass
+
+
+def requirements_pins(text):
+    """The name==version pins of a requirements file, names in lower case (the same form as VENV_PINS)."""
+    return {m.group(1).lower(): m.group(2) for m in re.finditer(r'(?m)^([A-Za-z0-9_.-]+)==(\S+)', text or '')}
+
+
+def venv_refresh_for_rollback(backup_path, restored_version, prefix=None):
+    """The Rollback puts an older editor file back and leaves the venv as it is. If that file pins other
+    versions than the venv holds, it would try a rebuild at its first start, and the rebuild cannot pass: it
+    builds from the channel's requirements.txt (the newer pins) and then checks the venv against the older
+    file's own pins (ops #1601). When the venv matches the build being left, write the state that older
+    editors (v2.1.19 and up) already stop on: 'done' for their own version. Never raises."""
+    import sys
+    try:
+        prefix = sys.prefix if prefix is None else prefix
+        if os.path.realpath(prefix) != os.path.realpath(VENV_DIR):
+            return False
+        if venv_stale_packages():
+            return False  # the venv is behind the build being left: a rebuild is still due
+        with open(backup_path, 'r', encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        block = re.search(r'(?m)^VENV_PINS\s*=\s*\{(.*?)\}', text, re.S)
+        if not block:
+            return False  # a build from before the pins: it only rebuilds a Python below 3.10
+        old_pins = dict(re.findall(r"""['"]([^'"]+)['"]\s*:\s*['"]([^'"]+)['"]""", block.group(1)))
+        differ = venv_stale_packages(pins=old_pins)
+        if not old_pins or not differ or not restored_version or restored_version == 'unknown':
+            return False
+        _venv_refresh_write_state('done', 'Rolled back to ' + restored_version + ': the venv keeps its other versions of '
+                                  + ', '.join(differ) + ' and this editor runs on them, so it does not rebuild.',
+                                  version=restored_version)
+        return True
+    except Exception:
+        return False
+
+
+def _venv_retarget(venv_dir, old_name, new_name):
+    """A venv remembers its own folder name in the shebang line of its scripts (pip, flask) and in
+    pyvenv.cfg. After the folder is renamed, point those at the new name."""
+    bindir = os.path.join(venv_dir, 'bin')
+    paths = [os.path.join(venv_dir, 'pyvenv.cfg')]
+    if os.path.isdir(bindir):
+        for name in os.listdir(bindir):
+            p = os.path.join(bindir, name)
+            if os.path.isfile(p) and not os.path.islink(p):
+                paths.append(p)
+    for p in paths:
+        try:
+            with open(p, 'rb') as f:
+                data = f.read()
+            if old_name.encode() not in data or b'\0' in data[:512]:
+                continue
+            mode = os.stat(p).st_mode
+            with open(p, 'wb') as f:
+                f.write(data.replace(old_name.encode(), new_name.encode()))
+            os.chmod(p, mode)
+        except OSError:
+            pass
+
+
+def refresh_venv_to_newer_python(run=None, fetch=None, editor_file=None, old_python=None, running_python=None):
+    """Build the venv again (python3.12 on Rocky 9 when the venv is on Python below 3.10, otherwise the Python the
+    venv runs on) and swap it in. Returns (ok, message). Never raises.
+    `run`, `fetch` and `running_python` can be replaced (the tests do)."""
+    run = run or subprocess.run
+    editor_file = editor_file or os.path.abspath(__file__)
+    if fetch is None:
+        import urllib.request
+        import ssl
+        ctx = ssl.create_default_context()
+
+        def fetch(url):
+            req = urllib.request.Request(url, headers={'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION})
+            with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+                return resp.read().decode('utf-8')
+    work = VENV_NEW_DIR + '.req'
+    try:
+        if old_python is None:
+            import sys
+            old_python = tuple(sys.version_info[:2]) < VENV_REFRESH_MIN_PYTHON
+        if old_python:
+            # Rocky/RHEL 9: the system python3 is 3.9, so the venv comes from python3.12.
+            py = shutil.which('python3.12')
+            if not py:
+                run(['dnf', 'install', '-y', 'python3.12', 'python3.12-pip'], capture_output=True, text=True, timeout=900)
+                py = shutil.which('python3.12')
+            if not py:
+                return False, 'python3.12 is not available from the dnf repositories'
+        else:
+            # The venv already runs on Python 3.10 or newer (Ubuntu/Debian: the system python3; Rocky 9
+            # after the first rebuild: python3.12). Build the new venv from that same interpreter. On Rocky 9
+            # the system python3 is 3.9, so choosing it would fail the check below (ops #1156).
+            import sys
+            if running_python is None:
+                running_python = os.path.realpath(sys.executable)
+            if running_python and os.path.isfile(running_python) and os.access(running_python, os.X_OK):
+                py = running_python
+            else:
+                py = shutil.which('python3')
+            if not py:
+                return False, 'python3 was not found'
+            r = run([py, '-c', 'import sys, venv; assert sys.version_info >= (3, 10)'], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                return False, 'the Python for the new venv (' + py + ') is older than 3.10 or has no venv module: ' + (r.stderr or r.stdout or '')[-200:]
+
+        branch = get_update_channel()
+        base = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{branch}/config-editor/"
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work, exist_ok=True)
+        req_main, req_psutil = os.path.join(work, 'requirements.txt'), os.path.join(work, 'requirements-psutil.txt')
+        for name, dest in (('requirements.txt', req_main), ('requirements-psutil.txt', req_psutil)):
+            text = fetch(base + name)
+            if '--hash=sha256:' not in text or '==' not in text:
+                return False, f'{name} from {branch} does not look like a pinned requirements file'
+            with open(dest, 'w') as f:
+                f.write(text)
+
+        # The check at the end holds the new venv to THIS file's pins. If the channel's requirements.txt lists
+        # other versions for them (the file is older than the channel: a Rollback put it back), a rebuild
+        # installs the channel's versions and can never pass. Stop before it builds anything (ops #1601).
+        with open(req_main) as f:
+            wanted = requirements_pins(f.read())
+        if set(VENV_PINS) <= set(wanted):
+            other = sorted(n for n in VENV_PINS if wanted[n] != VENV_PINS[n])
+            if other:
+                held = ', '.join(other) + ' (' + branch + ' lists ' + ', '.join(wanted[n] for n in other) \
+                    + '; this editor pins ' + ', '.join(VENV_PINS[n] for n in other) + ')'
+                if not venv_stale_packages(pins=wanted):
+                    return None, ('nothing to rebuild: the venv already holds the versions in the ' + branch
+                                  + ' requirements.txt, and this editor pins other versions of ' + held)
+                return False, ('the ' + branch + ' requirements.txt lists other versions than this editor pins, so a '
+                               'rebuild cannot match them: ' + held)
+
+        shutil.rmtree(VENV_NEW_DIR, ignore_errors=True)
+        r = run([py, '-m', 'venv', '--system-site-packages', VENV_NEW_DIR], capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            return False, 'could not create the new venv: ' + (r.stderr or r.stdout or '')[-300:]
+        newpy = os.path.join(VENV_NEW_DIR, 'bin', 'python3')
+        pip = [newpy, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--require-hashes', '-r']
+        r = run(pip + [req_main], capture_output=True, text=True, timeout=900)
+        if r.returncode != 0:
+            return False, 'pip install failed: ' + (r.stderr or r.stdout or '')[-300:]
+        have_psutil = run([newpy, '-c', 'import psutil'], capture_output=True, text=True, timeout=60).returncode == 0
+        if not have_psutil:
+            r = run(pip + [req_psutil], capture_output=True, text=True, timeout=900)
+            if r.returncode != 0:
+                return False, 'pip install of psutil failed: ' + (r.stderr or r.stdout or '')[-300:]
+
+        # The new venv must run THIS file's imports and parse it before it replaces the working one.
+        # It must also hold exactly the pinned versions: a requirements.txt older than this file
+        # would otherwise swap in the same stale libraries and look like a fix.
+        check = ('import sys, ast, json; assert sys.version_info >= (3, 10); '
+                 'import flask, ruamel.yaml, requests, urllib3, psutil; '
+                 'from importlib import metadata; '
+                 'bad = [n for n, v in json.loads(sys.argv[2]).items() if metadata.version(n) != v]; '
+                 'assert not bad, "packages differ from the pins: " + ", ".join(bad); '
+                 'ast.parse(open(sys.argv[1]).read())')
+        r = run([newpy, '-c', check, editor_file, json.dumps(VENV_PINS)], capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            return False, 'the new venv failed its check: ' + (r.stderr or r.stdout or '')[-300:]
+
+        _venv_retarget(VENV_NEW_DIR, 'venv.new', 'venv')
+        shutil.rmtree(VENV_PREV_DIR, ignore_errors=True)
+        os.rename(VENV_DIR, VENV_PREV_DIR)
+        try:
+            os.rename(VENV_NEW_DIR, VENV_DIR)
+        except OSError:
+            os.rename(VENV_PREV_DIR, VENV_DIR)
+            raise
+        return True, 'venv rebuilt on ' + os.path.basename(os.path.realpath(py)) + '; the old one is kept at ' + VENV_PREV_DIR
+    except Exception as e:
+        return False, f'venv refresh stopped: {e}'
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if os.path.isdir(VENV_NEW_DIR):
+            shutil.rmtree(VENV_NEW_DIR, ignore_errors=True)
+
+
+def start_venv_refresh():
+    """Called once at startup. Runs the rebuild in a background thread so the editor starts at once."""
+    try:
+        if not venv_refresh_needed():
+            return False
+    except Exception as e:
+        print(f'venv refresh: could not decide: {e}', flush=True)
+        return False
+
+    def _work():
+        import sys
+        stale = venv_stale_packages()
+        print('venv refresh: ' + ('this venv runs Python below 3.10' if tuple(sys.version_info[:2]) < VENV_REFRESH_MIN_PYTHON
+                                 else 'these packages are not the pinned versions: ' + ', '.join(stale)) + ', rebuilding the venv ...', flush=True)
+        ok, msg = refresh_venv_to_newer_python()
+        if ok is None:
+            # Nothing to rebuild (a Rollback put an older file back on a newer venv, ops #1601): not a failure.
+            _venv_refresh_write_state('skipped', msg)
+            print('venv refresh: ' + msg, flush=True)
+        elif ok:
+            _venv_refresh_write_state('done', msg)
+            print('✓ venv refresh: ' + msg + ' (restarting the editor onto it)', flush=True)
+            schedule_editor_self_restart()
+        else:
+            _venv_refresh_write_state('failed', msg)
+            print('WARNING: venv refresh failed, the old venv stays: ' + msg, flush=True)
+    threading.Thread(target=_work, name='venv-refresh', daemon=True).start()
+    return True
+
+# === END PYTHON VENV REFRESH ===
 
 # === WEB EDITOR BACKUP/ROLLBACK ENDPOINTS ===
 
@@ -12578,16 +14601,29 @@ def rollback_webeditor():
         data = request.get_json()
         filename = data.get('filename', '')
         
-        if not filename or '..' in filename or '/' in filename:
-            return jsonify({'success': False, 'error': 'Invalid filename'}), 400
-        
         webeditor_dir = '/opt/mediamtx-webeditor'
         webeditor_file = os.path.join(webeditor_dir, 'mediamtx_config_editor.py')
-        backup_path = os.path.join(webeditor_dir, filename)
-        
+
+        # The name must be a bare file name that stays inside the backup folder (ops #1302).
+        if (not isinstance(filename, str) or not filename or '..' in filename or '/' in filename
+                or '\\' in filename or os.path.basename(filename) != filename):
+            return jsonify({'success': False, 'error': 'Invalid filename'}), 400
+        backup_path = os.path.realpath(os.path.join(webeditor_dir, os.path.basename(filename)))
+        if not backup_path.startswith(os.path.realpath(webeditor_dir) + os.sep):
+            return jsonify({'success': False, 'error': 'Invalid filename'}), 400
+
         if not os.path.exists(backup_path):
             return jsonify({'success': False, 'error': 'Backup file not found'}), 404
         
+        # A build from before password hashing cannot read hashed passwords: without this every
+        # login would fail after the restart (ops #646). Done first, so a failure leaves the
+        # current version running with logins that still work.
+        passwords_reset = []
+        if not build_understands_hashed_passwords(backup_path):
+            passwords_reset = reset_hashed_passwords_for_old_build()
+            if passwords_reset is None:
+                return jsonify({'success': False, 'error': 'Rollback stopped: could not save new passwords to ' + INITIAL_PASSWORD_FILE + '. Nothing was changed.'}), 500
+
         # Backup current version before rollback
         current_backup = webeditor_file + f'.backup_{datetime.now().strftime("%Y%m%d_%H%M%S")}'
         shutil.copy2(webeditor_file, current_backup)
@@ -12595,29 +14631,82 @@ def rollback_webeditor():
         # Extract version from backup for response
         restored_version = 'unknown'
         try:
-            with open(backup_path, 'r') as f:
-                for line in f:
-                    if line.strip().startswith('CURRENT_VERSION'):
-                        restored_version = line.split('=')[1].strip().strip('"').strip("'")
-                        break
-                    if f.tell() > 5000:
-                        break
-        except:
+            # Read a block, not "for line in f": f.tell() inside that loop raises OSError, and the
+            # except below hid it, so the version always stayed "unknown" (ops #1302).
+            with open(backup_path, 'r', errors='replace') as f:
+                head = f.read(5000)
+            found = re.search(r'^[ \t]*CURRENT_VERSION[ \t]*=[ \t]*["\']([^"\'\n]+)["\']', head, re.MULTILINE)
+            if found:
+                restored_version = found.group(1).strip()
+        except Exception:
             pass
         
+        # A version from before the settings file (ops #1501) has the listen address, port, config path and
+        # backup folder as fixed lines. Write this box's settings into those lines, so the rollback does
+        # not move the editor to another address.
+        settings_carried, settings_left = [], []
+        restored_text = None
+        try:
+            with open(backup_path, 'r', encoding='utf-8', errors='replace') as f:
+                backup_text = f.read()
+            if SETTINGS_SUPPORT_MARK not in backup_text and WEB_SETTINGS:
+                restored_text, settings_carried, settings_left = carry_settings_into_old_build(backup_text, WEB_SETTINGS)
+        except OSError:
+            restored_text = None
+
         # Restore backup
-        shutil.copy2(backup_path, webeditor_file)
-        os.chmod(webeditor_file, 0o644)
-        
+        if restored_text is not None and settings_carried:
+            restore_tmp = webeditor_file + '.new'
+            try:
+                with open(restore_tmp, 'w', encoding='utf-8') as f:
+                    f.write(restored_text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(restore_tmp, 0o644)
+                os.replace(restore_tmp, webeditor_file)
+            finally:
+                try:
+                    os.remove(restore_tmp)
+                except OSError:
+                    pass
+        else:
+            shutil.copy2(backup_path, webeditor_file)
+            os.chmod(webeditor_file, 0o644)
+
+        # The older file may pin other package versions than the venv holds. Tell it not to try a rebuild
+        # that cannot pass (ops #1601). Never stops the rollback.
+        venv_refresh_for_rollback(backup_path, restored_version)
+
         # Restart onto the restored file (after the response goes out)
         restarted = schedule_editor_self_restart()
 
-        return jsonify({
+        result = {
             'success': True,
             'restored_version': restored_version,
             'backup_of_current': current_backup,
-            'restarted': restarted
-        })
+            'restarted': restarted,
+            'passwords_reset': passwords_reset
+        }
+        notices = []
+        if passwords_reset:
+            result['password_file'] = INITIAL_PASSWORD_FILE
+            notices.append('That version is older than password hashing, so every account got a new password: '
+                           + ', '.join(passwords_reset) + '. A server admin reads them as root in '
+                           + INITIAL_PASSWORD_FILE + '. Update again later to store them hashed.')
+        if settings_carried or settings_left:
+            result['settings_carried'] = settings_carried
+            result['settings_not_carried'] = settings_left
+        if settings_carried:
+            notices.append('That version does not read ' + SETTINGS_FILE + ', so these settings were written into its '
+                           'file: ' + ', '.join(settings_carried) + '. Updating again later reads them from '
+                           + SETTINGS_FILE + ' again.')
+        if settings_left:
+            notices.append('These settings in ' + SETTINGS_FILE + ' could not be written into that version, because '
+                           'its lines are not the standard ones: ' + ', '.join(settings_left) + '. It uses what its '
+                           'own file says.')
+        if notices:
+            result['notice'] = ' '.join(notices)
+        return jsonify(result)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
@@ -12644,6 +14733,7 @@ KNOWN_PORTS = {
     '8000/udp': ('RTP', False),
     '8001/udp': ('RTCP', False),
 }
+KNOWN_PORTS[f"{LISTEN['port']}/tcp"] = ('Web Editor', True)   # WEB_PORT of the settings file (ops #1501)
 
 def get_ssh_port():
     """Detect current SSH port"""
@@ -12656,14 +14746,39 @@ def get_ssh_port():
         pass
     return '22'
 
+def firewalld_rules_response():
+    """Firewall tab data for a firewalld box (no ufw): the open ports in the default zone."""
+    rc, out, err = _firewall_exec(['firewall-cmd', '--list-ports'], timeout=10)
+    if rc != 0:
+        if 'not running' in (err + out).lower():
+            return jsonify({'success': True, 'status': 'inactive', 'rules': [], 'protected_ports': sorted(protected_firewall_ports())})
+        return jsonify({'success': False, 'error': 'Could not read firewall status: ' + ((err or out).strip()[:200] or f'exit {rc}')})
+    protected = protected_firewall_ports()
+    ssh_port = get_ssh_port()
+    rules = []
+    for port_proto in out.split():
+        port, _, proto = port_proto.partition('/')
+        description = KNOWN_PORTS.get(port_proto, ('',))[0]
+        if not description and port == ssh_port and proto == 'tcp':
+            description = f'SSH (port {ssh_port})'
+        rules.append({'port': port, 'proto': proto, 'action': 'ALLOW',
+                      'protected': port_proto in protected, 'description': description,
+                      'rule_text': port_proto})
+    return jsonify({'success': True, 'status': 'active', 'rules': rules, 'protected_ports': sorted(protected)})
+
+
 @app.route('/api/firewall/rules')
 @admin_required
 def get_firewall_rules():
     """Get current UFW rules"""
     try:
-        # Get UFW status
-        result = subprocess.run(['sudo', 'ufw', 'status'], capture_output=True, text=True, timeout=10)
-        output = result.stdout
+        # Same privilege path as rule changes, so an unprivileged console reports
+        # the real rules instead of an empty "inactive".
+        if firewall_tool() == 'firewalld':
+            return firewalld_rules_response()
+        rc, output, err = _firewall_exec(['ufw', 'status'], timeout=10)
+        if rc != 0:
+            return jsonify({'success': False, 'error': 'Could not read firewall status: ' + ((err or output).strip()[:200] or f'exit {rc}')})
         
         # Parse status
         status = 'inactive'
@@ -12673,11 +14788,7 @@ def get_firewall_rules():
         # Detect SSH port for protection
         ssh_port = get_ssh_port()
         
-        # Build dynamic protected ports list
-        protected = [f'{ssh_port}/tcp', '80/tcp', '443/tcp', '5000/tcp']
-        # Add TAK ports if TAK Server exists
-        if os.path.exists('/opt/tak'):
-            protected.extend(['8089/tcp', '8443/tcp', '8446/tcp', '8444/tcp'])
+        protected = sorted(protected_firewall_ports())
         
         # Parse rules
         rules = []
@@ -12749,14 +14860,13 @@ def add_firewall_rule():
         if not port or not isinstance(port, int) or port < 1 or port > 65535:
             return jsonify({'success': False, 'error': 'Invalid port number'}), 400
         
-        if protocol == 'both':
-            subprocess.run(['sudo', 'ufw', 'allow', f'{port}/tcp'], capture_output=True, timeout=10)
-            subprocess.run(['sudo', 'ufw', 'allow', f'{port}/udp'], capture_output=True, timeout=10)
-            print(f"✓ UFW rules created: allow {port}/tcp and {port}/udp", flush=True)
-        else:
-            subprocess.run(['sudo', 'ufw', 'allow', f'{port}/{protocol}'], capture_output=True, timeout=10)
-            print(f"✓ UFW rule created: allow {port}/{protocol}", flush=True)
-        
+        if protocol not in ('tcp', 'udp', 'both'):
+            return jsonify({'success': False, 'error': 'Invalid protocol'}), 400
+        protos = ['tcp', 'udp'] if protocol == 'both' else [protocol]
+        failures = fw_apply([('allow', port, p) for p in protos])
+        if failures:
+            return jsonify({'success': False, 'error': firewall_warning(failures)}), 500
+
         return jsonify({'success': True})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -12773,21 +14883,14 @@ def remove_firewall_rule():
             return jsonify({'success': False, 'error': 'Invalid rule'}), 400
         
         # Safety check - don't allow removing protected ports
-        ssh_port = get_ssh_port()
-        protected = [f'{ssh_port}/tcp', '80/tcp', '443/tcp', '5000/tcp']
-        if os.path.exists('/opt/tak'):
-            protected.extend(['8089/tcp', '8443/tcp', '8446/tcp', '8444/tcp'])
-        
-        if rule in protected:
+        if rule in protected_firewall_ports():
             return jsonify({'success': False, 'error': 'Cannot remove protected port'}), 403
-        
-        result = subprocess.run(['sudo', 'ufw', 'delete', 'allow', rule], 
-                              capture_output=True, text=True, timeout=10)
-        
-        if result.returncode != 0:
-            return jsonify({'success': False, 'error': result.stderr or 'Failed to remove rule'}), 500
-        
-        print(f"✓ UFW rule removed: {rule}", flush=True)
+
+        port, proto = rule.split('/', 1)
+        ok, msg = fw_port('delete', port, proto)
+        if not ok:
+            return jsonify({'success': False, 'error': msg}), 500
+
         return jsonify({'success': True})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -12796,8 +14899,26 @@ def remove_firewall_rule():
 
 # === MEDIAMTX VERSION ENDPOINTS ===
 
-MEDIAMTX_GITHUB_API = 'https://api.github.com/repos/bluenviron/mediamtx/releases/latest'
+MEDIAMTX_REPO = 'bluenviron/mediamtx'
+MEDIAMTX_GITHUB_API = f'https://api.github.com/repos/{MEDIAMTX_REPO}/releases/latest'
 MEDIAMTX_BINARY = '/usr/local/bin/mediamtx-docker-wrapper'
+
+# Everything this console downloads and then runs as root is checked against a SHA-256 first
+# (ops #623). MediaMTX publishes a checksums.sha256 with every release; the GStreamer plugin
+# and NetBird's install script are pinned in this file.
+def sha256_hex(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_checksums(text):
+    """Parse sha256sum output ('<hex> *<name>' or '<hex>  <name>' per line) into {name: hex}."""
+    out = {}
+    for line in (text or '').splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and re.fullmatch(r'[0-9a-fA-F]{64}', parts[0]):
+            out[parts[1].strip().lstrip('*')] = parts[0].lower()
+    return out
 
 # Which release asset this host can actually run. Upstream names them
 # mediamtx_<ver>_linux_{amd64,arm64,armv7,armv6}.tar.gz — note arm64, NOT the
@@ -12816,6 +14937,12 @@ MEDIAMTX_ARCH_MAP = {
     'armv6l': 'armv6',
 }
 MEDIAMTX_ARCH = MEDIAMTX_ARCH_MAP.get(platform.machine(), 'amd64')
+
+
+def mediamtx_release_asset_names(tag):
+    """Release file names for `tag`, used when only the tag is known (GitHub API refused).
+    MediaMTX names them mediamtx_<tag>_linux_<arch>.tar.gz and publishes checksums.sha256."""
+    return [f'mediamtx_{tag}_linux_{arch}.tar.gz' for arch in sorted(set(MEDIAMTX_ARCH_MAP.values()))] + ['checksums.sha256']
 
 # ELF e_machine values, for checking a downloaded binary against this host
 # BEFORE it is installed. Read from the file header — the candidate is never
@@ -12859,15 +14986,9 @@ def check_mediamtx_version():
         except Exception as e:
             print(f"Error getting MediaMTX version: {e}", flush=True)
         
-        # Get latest from GitHub
+        # Get latest from GitHub (cached, with a github.com fallback when the API is rate limited)
         ctx = ssl.create_default_context()
-        req = urllib.request.Request(MEDIAMTX_GITHUB_API, headers={
-            'Accept': 'application/vnd.github.v3+json',
-            'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION
-        })
-        
-        with urllib.request.urlopen(req, timeout=10, context=ctx) as response:
-            data = json.loads(response.read().decode())
+        data, gh_info = github_latest_release(MEDIAMTX_REPO, ctx, asset_names=mediamtx_release_asset_names)
         
         remote_version = data.get('tag_name', '')
         release_notes = data.get('body', 'No release notes provided.')
@@ -12891,7 +15012,10 @@ def check_mediamtx_version():
             'update_available': update_available,
             'release_notes': release_notes,
             'published_at': published_at,
-            'html_url': html_url
+            'html_url': html_url,
+            'checked_at': gh_info['checked_at'],
+            'stale': gh_info['stale'],
+            'notice': gh_info['notice']
         })
     except Exception as e:
         return jsonify({
@@ -13128,6 +15252,23 @@ def mtx_restart_checked(timeout=25):
     return res
 
 
+def mtx_selinux_relabel(path):
+    """Reset the SELinux label of path to the policy default, when restorecon exists.
+
+    shutil.copy2 carries the source's label along, so a binary staged in /tmp lands in
+    /usr/local/bin as user_tmp_t and systemd then cannot start it (status=203/EXEC on
+    Rocky 9, SELinux Enforcing). Best effort: boxes without SELinux have no restorecon."""
+    restorecon = shutil.which('restorecon') or next(
+        (p for p in ('/usr/sbin/restorecon', '/sbin/restorecon') if os.path.exists(p)), None)
+    if not restorecon:
+        return False
+    try:
+        r = subprocess.run([restorecon, path], capture_output=True, timeout=10)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def mtx_install_binary(src_path):
     """Back up the current MediaMTX binary and install src_path over it.
     Returns the backup path ('' if there was nothing to back up). Raises on
@@ -13171,8 +15312,19 @@ def mtx_install_binary(src_path):
         if os.path.exists(MEDIAMTX_BINARY):
             backup = MEDIAMTX_BINARY + '.backup_' + datetime.now().strftime('%Y%m%d_%H%M%S')
             shutil.copy2(MEDIAMTX_BINARY, backup)
-        shutil.copy2(src_path, MEDIAMTX_BINARY)
-        os.chmod(MEDIAMTX_BINARY, 0o755)
+        # Copy beside the live binary, then rename over it: a kill in the middle leaves the old
+        # binary whole, never half a file the kernel cannot run (ops #1316).
+        staged = MEDIAMTX_BINARY + '.new'
+        try:
+            shutil.copy2(src_path, staged)
+            os.chmod(staged, 0o755)
+            os.replace(staged, MEDIAMTX_BINARY)
+        finally:
+            try:
+                os.remove(staged)
+            except OSError:
+                pass
+        mtx_selinux_relabel(MEDIAMTX_BINARY)
         return backup
 
     # Broker path: stage the candidate into an editor-owned, broker-writable dir
@@ -13209,6 +15361,128 @@ def mtx_install_binary(src_path):
         if line.startswith('BACKUP='):
             backup = line.split('=', 1)[1].strip()
     return backup
+
+
+# --- Upgrade / rollback bookkeeping (ops #1316) --------------------------------------------
+# ROLLBACK_STATE_FILE says what the last upgrade from this editor did (which saved binary holds
+# the version before it, and which version it installed), so Rollback can tell that MediaMTX was
+# changed by something else since. UPGRADE_MARKER_FILE exists only while an upgrade is between
+# "stopped MediaMTX" and "MediaMTX is running again": if the editor is killed in that window the
+# file is left behind and the next start puts MediaMTX back.
+ROLLBACK_STATE_FILE = '/opt/mediamtx-webeditor/rollback_state.json'
+UPGRADE_MARKER_FILE = '/opt/mediamtx-webeditor/upgrade_in_progress.json'
+
+
+def _json_file_read(path):
+    try:
+        with open(path, 'r') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return {}
+
+
+def _json_file_write(path, data):
+    """Write json to path through a temp file and a rename. Best effort: returns False on failure."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"WARNING: could not write {path}: {e}", flush=True)
+        return False
+
+
+def _json_file_remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def mtx_binary_backups():
+    """Saved MediaMTX binaries, newest first. Looks in both places: the old in-place name (root
+    and helper mode) and the broker-mode folder."""
+    import glob
+    return sorted(glob.glob(f'{MEDIAMTX_BINARY}.backup_*')
+                  + glob.glob(os.path.join(MTX_BIN_BACKUP_DIR, 'mediamtx.backup_*')),
+                  key=lambda p: os.path.basename(p), reverse=True)
+
+
+def _fmt_version(t):
+    return 'v' + '.'.join(str(x) for x in t) if t else 'unknown'
+
+
+def find_rollback_target():
+    """The saved binary Rollback would restore, as (path, ''), or (None, plain reason).
+
+    Only a saved version OLDER than the one installed counts: Rollback never moves forward (the
+    copy of the newer binary that a Rollback leaves behind must not be offered again), and when the
+    saved copy came from the last upgrade of this editor, MediaMTX must still be the version that
+    upgrade installed. If an installer script or a hand copy changed it since, the saved copy is
+    from further back than the operator expects, so Rollback refuses instead of jumping over
+    versions."""
+    backups = mtx_binary_backups()
+    if not backups:
+        return None, 'No backup found to rollback to'
+    installed = mtx_binary_version()
+    state = _json_file_read(ROLLBACK_STATE_FILE) or {}
+    for path in backups:
+        saved = mtx_binary_version(path)
+        if installed is not None and saved is not None and saved >= installed:
+            continue   # not older than what is installed: nothing to go back to
+        if installed is not None and state.get('backup') == path:
+            last = parse_mtx_version(state.get('to_version', ''))
+            if last is not None and last != installed:
+                return None, (f'MediaMTX was changed outside this editor after the saved copy '
+                              f'({_fmt_version(saved)}) was made: the last upgrade here installed '
+                              f'{_fmt_version(last)}, and {_fmt_version(installed)} is installed now. '
+                              f'Going back to {_fmt_version(saved)} would skip versions, so nothing '
+                              f'was changed.')
+        return path, ''
+    return None, ('No older version is saved. The saved copies are the same as, or newer than, '
+                  f'the installed {_fmt_version(installed)}, so there is nothing to go back to.')
+
+
+def recover_interrupted_upgrade():
+    """Run once when the editor starts. If an upgrade was killed while MediaMTX was stopped, start
+    MediaMTX again, and put the saved binary back when the new one will not run. Returns a short
+    sentence about what it did, or None when no upgrade was interrupted."""
+    marker = _json_file_read(UPGRADE_MARKER_FILE)
+    if marker is None:
+        return None
+    if mtx_unit_state() == 'active':
+        _json_file_remove(UPGRADE_MARKER_FILE)
+        return 'an upgrade was interrupted but MediaMTX is running'
+    print("RECOVER: an upgrade was interrupted and MediaMTX is not running; starting it", flush=True)
+    mtx_systemctl('start')
+    ok, _state = mtx_wait_active(timeout=20, settle=3)
+    what = 'started MediaMTX again after an interrupted upgrade'
+    saved = marker.get('binary_backup') or ''
+    if not ok and saved and os.path.exists(saved):
+        print(f"RECOVER: it still does not run; putting back the saved binary {saved}", flush=True)
+        try:
+            mtx_systemctl('stop')
+            mtx_install_binary(saved)
+            mtx_systemctl('restart')
+            ok, _state = mtx_wait_active(timeout=20, settle=3)
+            what = 'put the saved MediaMTX binary back after an interrupted upgrade'
+        except Exception as e:
+            print(f"RECOVER: could not put the saved binary back: {e}", flush=True)
+    if ok:
+        _json_file_remove(UPGRADE_MARKER_FILE)
+        return what
+    print("RECOVER: MediaMTX is still down; it needs attention (the marker stays, so the next editor "
+          "start tries again)", flush=True)
+    return 'MediaMTX is down after an interrupted upgrade and could not be started'
 
 
 def schedule_editor_self_restart(delay=1.5):
@@ -13288,15 +15562,16 @@ def upgrade_mediamtx():
         ctx = ssl.create_default_context()
         
         # Step 1: Get latest release info to find download URL
-        req = urllib.request.Request(MEDIAMTX_GITHUB_API, headers={
-            'Accept': 'application/vnd.github.v3+json',
-            'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION
-        })
-        
-        with urllib.request.urlopen(req, timeout=10, context=ctx) as response:
-            data = json.loads(response.read().decode())
+        data, gh_info = github_latest_release(MEDIAMTX_REPO, ctx, asset_names=mediamtx_release_asset_names)
         
         remote_version = data.get('tag_name', '')
+
+        # An upgrade is a deliberate act: do not act on an old saved answer when GitHub could not
+        # be asked (ops #1316).
+        if gh_info.get('stale'):
+            return jsonify({'success': False, 'error':
+                            'GitHub could not be asked for the newest MediaMTX release just now (this is '
+                            'an older saved answer). Try again in a few minutes. Nothing was changed.'}), 400
         
         # Find the tar.gz asset for THIS host's architecture
         asset_tag = 'linux_' + MEDIAMTX_ARCH
@@ -13326,6 +15601,15 @@ def upgrade_mediamtx():
         except:
             pass
 
+        # Only ever go forward: a release that is the same as, or older than, what is installed
+        # (a stale answer, or MediaMTX installed by hand ahead of the editor) is refused.
+        installed_t, remote_t = parse_mtx_version(previous_version), parse_mtx_version(remote_version)
+        if installed_t is not None and remote_t is not None and remote_t <= installed_t:
+            return jsonify({'success': False, 'error':
+                            f'MediaMTX {_fmt_version(installed_t)} is installed and the newest release is '
+                            f'{_fmt_version(remote_t)}, so there is nothing to upgrade to. '
+                            'Nothing was changed.'}), 400
+
         # Step 2: Download new version (service keeps running until the swap)
         print(f"UPGRADE: Downloading {download_url}...", flush=True)
         tmp_tar = '/tmp/mediamtx_upgrade.tar.gz'
@@ -13336,9 +15620,36 @@ def upgrade_mediamtx():
         })
         
         with urllib.request.urlopen(req, timeout=60, context=ctx) as response:
-            with open(tmp_tar, 'wb') as f:
-                f.write(response.read())
-        
+            tar_bytes = response.read()
+
+        # Check the download against the SHA-256 MediaMTX publishes with the release
+        # before it is written out or unpacked (ops #623). Fail closed.
+        tar_name = download_url.rsplit('/', 1)[-1]
+        sums_url = ''
+        for asset in data.get('assets', []):
+            if asset.get('name') == 'checksums.sha256':
+                sums_url = asset.get('browser_download_url', '')
+                break
+        if not sums_url:
+            return jsonify({'success': False, 'error':
+                            f'MediaMTX {remote_version or "latest"} has no checksums.sha256 to verify '
+                            'the download against. Nothing was changed.'}), 400
+        sreq = urllib.request.Request(sums_url, headers={
+            'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION
+        })
+        with urllib.request.urlopen(sreq, timeout=30, context=ctx) as sresp:
+            expected_sha = parse_checksums(sresp.read().decode('utf-8', 'replace')).get(tar_name)
+        if not expected_sha:
+            return jsonify({'success': False, 'error':
+                            f'The MediaMTX checksum list has no entry for {tar_name}. '
+                            'Nothing was changed.'}), 400
+        if sha256_hex(tar_bytes) != expected_sha:
+            return jsonify({'success': False, 'error':
+                            f'Checksum mismatch for {tar_name}: the download does not match what '
+                            'MediaMTX published. Nothing was changed.'}), 400
+        with open(tmp_tar, 'wb') as f:
+            f.write(tar_bytes)
+
         # Step 5: Extract binary
         if os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir)
@@ -13372,10 +15683,16 @@ def upgrade_mediamtx():
                             + _ELF_MACHINE_NAMES.get(want_machine, hex(want_machine))
                             + '). Refusing to install it. Nothing was changed.'}), 400
 
-        # Step 6: Stop MediaMTX — abort with nothing changed if we can't
+        # Step 6: Stop MediaMTX — abort with nothing changed if we can't.
+        # The marker is there from now until MediaMTX runs again. If this process is killed in
+        # between, the next editor start sees it and starts MediaMTX (recover_interrupted_upgrade).
         print(f"UPGRADE: Stopping MediaMTX for upgrade to {remote_version}...", flush=True)
+        upgrade_marker = {'started': time.time(), 'previous_version': previous_version,
+                          'target_version': remote_version, 'binary_backup': ''}
+        _json_file_write(UPGRADE_MARKER_FILE, upgrade_marker)
         stop_res = mtx_systemctl('stop')
         if stop_res.returncode != 0:
+            _json_file_remove(UPGRADE_MARKER_FILE)
             err = (stop_res.stderr or b'').decode(errors='replace').strip()
             return jsonify({'success': False, 'error': 'Could not stop MediaMTX: ' + (err or 'systemctl stop failed')}), 500
         time.sleep(2)
@@ -13389,6 +15706,8 @@ def upgrade_mediamtx():
         # Step 8: Replace binary (NOT the yaml)
         backup_path = mtx_install_binary(new_binary)
         print(f"UPGRADE: Binary replaced with {remote_version} (backup: {backup_path})", flush=True)
+        upgrade_marker['binary_backup'] = backup_path
+        _json_file_write(UPGRADE_MARKER_FILE, upgrade_marker)
 
         # Step 9: Clean up
         os.remove(tmp_tar)
@@ -13421,6 +15740,7 @@ def upgrade_mediamtx():
                 rollback_error = str(rb_exc)
 
             if rolled_back:
+                _json_file_remove(UPGRADE_MARKER_FILE)
                 print(f"UPGRADE: rolled back to {previous_version or 'previous version'}", flush=True)
                 return jsonify({'success': False, 'rollback': True, 'error':
                                 f'MediaMTX {remote_version} did not stay running '
@@ -13437,6 +15757,15 @@ def upgrade_mediamtx():
                             f'config backup: {yaml_backup_path}.'}), 500
 
         print(f"UPGRADE: MediaMTX successfully upgraded to {remote_version}", flush=True)
+        _json_file_remove(UPGRADE_MARKER_FILE)
+        if backup_path:
+            # Tells Rollback which saved binary is the version before this upgrade, and what this
+            # upgrade installed, so it can tell if something else changed MediaMTX later.
+            installed_now = mtx_binary_version()
+            _json_file_write(ROLLBACK_STATE_FILE, {
+                'backup': backup_path, 'from_version': previous_version,
+                'to_version': _fmt_version(installed_now) if installed_now else remote_version,
+                'time': time.time()})
 
         return jsonify({
             'success': True,
@@ -13445,10 +15774,13 @@ def upgrade_mediamtx():
             'backup_path': backup_path
         })
     except Exception as e:
-        # Try to restart MediaMTX in case it was stopped
+        # Try to restart MediaMTX in case it was stopped. The marker stays unless it is running,
+        # so the next editor start tries again.
         try:
             mtx_systemctl('start')
-        except:
+            if mtx_wait_active(timeout=10, settle=2)[0]:
+                _json_file_remove(UPGRADE_MARKER_FILE)
+        except Exception:
             pass
         return jsonify({'success': False, 'error': str(e)}), 500
 
@@ -13630,6 +15962,77 @@ def test_mediamtx_upgrade():
             test_proc.terminate()
         return jsonify({'success': False, 'error': str(e)})
 
+def mtx_remove_config_field(text, field_path):
+    """Remove one YAML field that an older MediaMTX reports as unknown (ops #647).
+
+    MediaMTX names a nested field with a dotted path ('pathDefaults.moqTransport');
+    a top-level one is just its name. Walks the indentation: finds each parent key
+    in turn, then deletes the last key together with everything nested under it.
+    A parent key may itself contain dots (a path name such as 'cam.1'), so every
+    split of the remaining path is tried. Returns (new_text, True) when something
+    was removed, else (text, False). Plain text surgery, so comments and the
+    order of the file stay as they were."""
+    import re
+    lines = text.splitlines(keepends=True)
+    key_re = re.compile(r'^(\s*)(?:"([^"]+)"|\'([^\']+)\'|([^\s#:][^:#]*?))\s*:(?:\s|$)')
+
+    def parse(i):
+        m = key_re.match(lines[i])
+        if not m:
+            return None
+        return len(m.group(1)), (m.group(2) or m.group(3) or m.group(4))
+
+    def block_end(i, indent):
+        j = i + 1
+        while j < len(lines):
+            st = lines[j].strip()
+            if st and not st.startswith('#'):
+                ind = len(lines[j]) - len(lines[j].lstrip())
+                if ind < indent or (ind == indent and not st.startswith('- ')):
+                    break
+            j += 1
+        while j > i + 1 and (not lines[j - 1].strip() or lines[j - 1].strip().startswith('#')):
+            j -= 1   # trailing blank lines and comments belong to what follows
+        return j
+
+    def find(lo, hi, parts):
+        child_indent = None
+        i = lo
+        while i < hi:
+            st = lines[i].strip()
+            if not st or st.startswith('#'):
+                i += 1
+                continue
+            parsed = parse(i)
+            if parsed is None:
+                i += 1
+                continue
+            indent, key = parsed
+            if child_indent is None:
+                child_indent = indent
+            if indent != child_indent:
+                i += 1
+                continue
+            end = block_end(i, indent)
+            for k in range(1, len(parts) + 1):
+                if key == '.'.join(parts[:k]):
+                    if k == len(parts):
+                        return i, end
+                    hit = find(i + 1, end, parts[k:])
+                    if hit:
+                        return hit
+            i = end
+        return None
+
+    parts = [p for p in field_path.split('.') if p]
+    if not parts:
+        return text, False
+    hit = find(0, len(lines), parts)
+    if not hit:
+        return text, False
+    return ''.join(lines[:hit[0]] + lines[hit[1]:]), True
+
+
 @app.route('/api/mediamtx/version/rollback', methods=['POST'])
 @admin_required
 def rollback_mediamtx():
@@ -13638,22 +16041,13 @@ def rollback_mediamtx():
         import shutil
         import glob
         
-        # Find most recent binary backup
-        # Search both legacy in-place backups (root/helper mode) and the
-        # broker-mode backup dir; newest first regardless of location.
-        backups = sorted(
-            glob.glob(f'{MEDIAMTX_BINARY}.backup_*')
-            + glob.glob(os.path.join(MTX_BIN_BACKUP_DIR, 'mediamtx.backup_*')),
-            key=lambda p: os.path.basename(p), reverse=True)
-        
-        if not backups:
-            return jsonify({'success': False, 'error': 'No backup found to rollback to'}), 400
-        
-        latest_backup = backups[0]
-        
-        # Extract timestamp from backup filename to find matching YAML backup
-        backup_timestamp = latest_backup.split('backup_')[1] if 'backup_' in latest_backup else ''
-        yaml_backup = f'{CONFIG_FILE}.backup_{backup_timestamp}' if backup_timestamp else ''
+        # Pick the saved binary to go back to: the newest one that is OLDER than what is installed,
+        # and still the version before the last upgrade made here (ops #1316). This refuses a
+        # second click (the copy of the newer binary a Rollback leaves is not older) and a saved
+        # copy from further back than the operator expects.
+        latest_backup, why_not = find_rollback_target()
+        if not latest_backup:
+            return jsonify({'success': False, 'error': why_not}), 400
         
         # Get version of backup
         restored_version = ''
@@ -13684,18 +16078,36 @@ def rollback_mediamtx():
         backup_config_file('rolling back MediaMTX')
 
         # Restore binary
-        mtx_install_binary(latest_backup)
+        newer_backup = mtx_install_binary(latest_backup)   # backup of the binary we are leaving
         print(f"ROLLBACK: Binary restored from {latest_backup}", flush=True)
         
-        # Restore YAML if backup exists
-        if yaml_backup and os.path.exists(yaml_backup):
-            mtx_copy_priv(yaml_backup, CONFIG_FILE)
-            print(f"ROLLBACK: YAML config restored from {yaml_backup}", flush=True)
+        # The config stays exactly as it is now. The copy taken when the upgrade ran is NOT put
+        # back: it would bring back a Stream Key or password the operator changed after the upgrade
+        # (ops #1316). Only a field the older MediaMTX refuses is taken out, below.
         
         # Try to start — if it fails, auto-fix unknown fields
         fields_removed = []
         max_fix_attempts = 5
-        
+
+        def give_up(reason):
+            """The older binary cannot run this config: put back the newer binary and the
+            config from before the rollback, so MediaMTX is never left down (ops #647)."""
+            print(f"ROLLBACK: {reason}; putting the newer binary and config back", flush=True)
+            back = 'the newer version is back'
+            try:
+                mtx_systemctl('stop')
+                time.sleep(1)
+                if newer_backup and os.path.exists(newer_backup):
+                    mtx_install_binary(newer_backup)
+                else:
+                    back = 'the old binary could not be swapped back (no copy of the newer one)'
+                mtx_copy_priv(pre_rollback_yaml, CONFIG_FILE)
+                mtx_systemctl('start')
+            except Exception as e:
+                back = f'putting the newer version back failed: {e}'
+            return jsonify({'success': False, 'rolled_back': False, 'fields_removed': fields_removed,
+                            'error': f'MediaMTX {restored_version or "(older version)"} cannot start with this config: {reason}. Nothing was rolled back; {back}.'}), 500
+
         for attempt in range(max_fix_attempts + 1):
             mtx_systemctl('start')
             time.sleep(3)
@@ -13706,12 +16118,7 @@ def rollback_mediamtx():
                 break
             
             if attempt >= max_fix_attempts:
-                # Give up — restore the pre-rollback state
-                print(f"ROLLBACK: Failed after {max_fix_attempts} fix attempts, restoring pre-rollback state", flush=True)
-                mtx_copy_priv(pre_rollback_yaml, CONFIG_FILE)
-                # We need to restore the newer binary too since old one won't start
-                # Find the newest non-backup mediamtx or re-download
-                return jsonify({'success': False, 'error': f'MediaMTX failed to start after rollback. Removed fields {fields_removed} but still failing.'}), 500
+                return give_up(f'still failing after removing {fields_removed}')
             
             # Parse error from journal
             log_result = subprocess.run(
@@ -13719,40 +16126,37 @@ def rollback_mediamtx():
                 capture_output=True, text=True
             )
             
-            # Look for "json: unknown field "fieldName""
+            # Look for "json: unknown field "fieldName"" (nested ones come as "parent.field")
             import re
             match = re.search(r'unknown field "([^"]+)"', log_result.stdout)
-            if match:
-                bad_field = match.group(1)
-                print(f"ROLLBACK: Removing incompatible field '{bad_field}' from YAML (attempt {attempt+1})", flush=True)
-                
-                # Remove the field from YAML
-                with open(CONFIG_FILE, 'r') as f:
-                    lines = f.readlines()
-                with open(CONFIG_FILE, 'w') as f:
-                    for line in lines:
-                        # Match top-level field (no leading whitespace)
-                        if line.startswith(bad_field + ':'):
-                            fields_removed.append(bad_field)
-                            continue
-                        f.write(line)
-                
-                # Stop before retry
-                mtx_systemctl('stop')
-                time.sleep(1)
-            else:
+            if not match:
                 # Unknown error, not a field issue
-                return jsonify({'success': False, 'error': f'MediaMTX failed to start: {log_result.stdout[-200:]}'}), 500
+                return give_up(f'start failed: {log_result.stdout[-200:].strip()}')
+            bad_field = match.group(1)
+            print(f"ROLLBACK: Removing incompatible field '{bad_field}' from YAML (attempt {attempt+1})", flush=True)
+
+            # Remove the field (and anything nested under it) from the YAML
+            with open(CONFIG_FILE, 'r') as f:
+                config_text = f.read()
+            config_text, removed = mtx_remove_config_field(config_text, bad_field)
+            if not removed:
+                return give_up(f'could not find the unknown field {bad_field} in the config')
+            with open(CONFIG_FILE, 'w') as f:
+                f.write(config_text)
+            fields_removed.append(bad_field)
+
+            # Stop before retry
+            mtx_systemctl('stop')
+            time.sleep(1)
         
         # Clean up
         try:
             os.remove(latest_backup)
-            if yaml_backup and os.path.exists(yaml_backup):
-                os.remove(yaml_backup)
             if os.path.exists(pre_rollback_yaml):
                 os.remove(pre_rollback_yaml)
         except:
             pass
+        _json_file_remove(ROLLBACK_STATE_FILE)
         
         print(f"ROLLBACK: Successfully restored to {restored_version}", flush=True)
         
@@ -13760,6 +16164,7 @@ def rollback_mediamtx():
             'success': True,
             'restored_version': restored_version,
             'fields_removed': fields_removed,
+            'config_kept': True,
             'backup_used': latest_backup
         })
         
@@ -13776,19 +16181,9 @@ def rollback_mediamtx():
 def rollback_status():
     """Check if a rollback backup is available"""
     try:
-        import glob
-        
-        # Search both legacy in-place backups (root/helper mode) and the
-        # broker-mode backup dir; newest first regardless of location.
-        backups = sorted(
-            glob.glob(f'{MEDIAMTX_BINARY}.backup_*')
-            + glob.glob(os.path.join(MTX_BIN_BACKUP_DIR, 'mediamtx.backup_*')),
-            key=lambda p: os.path.basename(p), reverse=True)
-        
-        if not backups:
-            return jsonify({'available': False})
-        
-        latest_backup = backups[0]
+        latest_backup, why_not = find_rollback_target()
+        if not latest_backup:
+            return jsonify({'available': False, 'reason': why_not})
         
         # Parse date from filename: mediamtx.backup_20260212_193841
         backup_date = ''
@@ -13812,8 +16207,7 @@ def rollback_status():
             'available': True,
             'backup_version': backup_version,
             'backup_date': backup_date,
-            'backup_path': latest_backup,
-            'yaml_backup': os.path.exists(f'{CONFIG_FILE}.backup_{latest_backup.split("backup_")[1]}') if 'backup_' in latest_backup else False
+            'backup_path': latest_backup
         })
     except:
         return jsonify({'available': False})
@@ -13834,6 +16228,11 @@ def rollback_status():
 # new build, which lives under its own assets/gst/el<N>/ path.
 GST_PLUGIN_DIR_RHEL = '/usr/lib64/gstreamer-1.0'
 GST_RTSPSINK_SO_REPO_PATH = 'config-editor/assets/gst/el{el}/libgstrtspclientsink.so'
+# SHA-256 of each committed .so, by EL major (ops #623). The download is refused unless it matches.
+# Rebuilding the .so means updating this too; tests/test_download_pins.py fails if they drift apart.
+GST_RTSPSINK_SO_SHA256 = {
+    '9': 'b1f4b5a5c78a980792f8907e2614d5584f743e3db838602bd040a6f82d9c8518',
+}
 
 # Editor-owned plugin dir, used when /usr/lib64/gstreamer-1.0 isn't writable.
 # infra-TAK hardened boxes run this editor as an unprivileged user with no sudo,
@@ -14143,6 +16542,12 @@ def deps_update():
                         so_bytes = resp.read()
                     if len(so_bytes) < 10000:
                         raise ValueError('downloaded .so too small')
+                    pinned_sha = GST_RTSPSINK_SO_SHA256.get(str(el))
+                    if not pinned_sha:
+                        raise ValueError(f'no pinned checksum for the el{el} plugin')
+                    if sha256_hex(so_bytes) != pinned_sha:
+                        raise ValueError('checksum mismatch: the downloaded plugin is not the one '
+                                         'this console version expects (nothing was installed)')
                     # Prefer the system dir when we can write it (standalone,
                     # running as root) so every GStreamer process on the box
                     # picks it up. Otherwise use our own dir, which needs no
@@ -14451,18 +16856,135 @@ def udp_listen_port(source_url):
         return None
 
 
-def _firewall_run(argv, timeout=20):
+def _firewall_exec(argv, timeout=20):
     """Run a ufw / firewall-cmd command as root: in-process when root, else via the
-    infra-TAK broker (hardened boxes, console unprivileged), else sudo -n. Returns
-    (returncode, error_text)."""
+    infra-TAK broker (hardened boxes, console unprivileged), else `sudo -n` (fails
+    fast instead of waiting on a password prompt). Returns (returncode, stdout, stderr)
+    as text.
+
+    Every firewall call used to be `subprocess.run(['sudo', 'ufw', ...])` with the
+    result thrown away. On infra-TAK boxes the console runs as an unprivileged user
+    with no sudo, so each call failed ("a password is required") and nothing said so:
+    saving the Protocols page reported success while the port stayed closed."""
     if os.geteuid() == 0:
         r = subprocess.run(argv, capture_output=True, timeout=timeout)
-        return r.returncode, r.stderr.decode(errors='replace')
+        return r.returncode, r.stdout.decode(errors='replace'), r.stderr.decode(errors='replace')
     br = _mtx_broker_exec(argv, timeout=timeout)
     if br is not None:
-        return br[0], br[2].decode(errors='replace')
-    r = subprocess.run(['sudo', '-n'] + argv, capture_output=True, timeout=timeout)
-    return r.returncode, r.stderr.decode(errors='replace')
+        return br[0], br[1].decode(errors='replace'), br[2].decode(errors='replace')
+    r = subprocess.run(['sudo', '-n'] + list(argv), capture_output=True, timeout=timeout)
+    return r.returncode, r.stdout.decode(errors='replace'), r.stderr.decode(errors='replace')
+
+
+def _firewall_run(argv, timeout=20):
+    """_firewall_exec without stdout. Returns (returncode, error_text)."""
+    rc, _out, err = _firewall_exec(argv, timeout=timeout)
+    return rc, err
+
+
+def firewall_tool():
+    """'ufw', 'firewalld', or None. ufw wins when both exist (infra-TAK installs a
+    ufw shim on RHEL, and the Firewall tab reads ufw's status). Checks the sbin
+    paths directly: a console service running as a plain user often has no sbin on
+    its PATH, so shutil.which alone reported "no firewall" on a box that had one."""
+    if shutil.which('ufw') or any(os.path.exists(p) for p in ('/usr/sbin/ufw', '/sbin/ufw', '/usr/bin/ufw')):
+        return 'ufw'
+    if shutil.which('firewall-cmd') or os.path.exists('/usr/bin/firewall-cmd'):
+        return 'firewalld'
+    return None
+
+
+def protected_firewall_ports():
+    """Rules that are never closed from this console: SSH, web, the console itself
+    and, when TAK Server is installed, its ports. Losing one locks the operator out."""
+    protected = {f'{get_ssh_port()}/tcp', '22/tcp', '80/tcp', '443/tcp', '5000/tcp', f"{LISTEN['port']}/tcp"}
+    if os.path.exists('/opt/tak'):
+        protected.update(['8089/tcp', '8443/tcp', '8446/tcp', '8444/tcp'])
+    return protected
+
+
+def fw_port(action, port, proto='tcp'):
+    """Open (action='allow') or close (action='delete') one port. Returns (ok, message).
+
+    A protected port is never closed; that is reported as ok, because the port is
+    in the state the operator needs. Callers must surface a failure: a firewall
+    rule that silently did not apply looks exactly like a working one until someone
+    outside tries to connect."""
+    port = str(port).strip()
+    if not port.isdigit() or not (1 <= int(port) <= 65535) or proto not in ('tcp', 'udp'):
+        return False, f'invalid port {port}/{proto}'
+    port = str(int(port))
+    allow = action == 'allow'
+    if not allow and f'{port}/{proto}' in protected_firewall_ports():
+        print(f"Firewall: left {port}/{proto} open (protected port)", flush=True)
+        return True, f'{port}/{proto} is a protected port and stays open'
+    tool = firewall_tool()
+    if tool is None:
+        return False, f'{port}/{proto}: no firewall tool (ufw or firewall-cmd) found'
+    try:
+        if tool == 'ufw':
+            rc, err = _firewall_run(['ufw', 'allow', f'{port}/{proto}'] if allow
+                                    else ['ufw', 'delete', 'allow', f'{port}/{proto}'])
+        else:
+            # Runtime + permanent, no --reload: a reload briefly drops outbound
+            # traffic and kills local senders (e.g. ffmpeg to a multicast group).
+            op = '--add-port' if allow else '--remove-port'
+            rc, err = _firewall_run(['firewall-cmd', f'{op}={port}/{proto}'])
+            if rc != 0 and 'not running' in err.lower():
+                # Nothing is filtering, so nothing to open or close.
+                return True, 'firewalld is not running'
+            if rc == 0:
+                rc, err = _firewall_run(['firewall-cmd', '--permanent', f'{op}={port}/{proto}'])
+    except Exception as e:
+        return False, f'{port}/{proto}: {e}'
+    if rc != 0:
+        detail = [l for l in err.strip().splitlines() if l.strip()]
+        return False, f'{port}/{proto}: ' + (detail[-1][:160] if detail else f'exit {rc}')
+    verb = 'opened' if allow else 'closed'
+    print(f"✓ Firewall: {verb} {port}/{proto} ({tool})", flush=True)
+    return True, f'{port}/{proto} {verb}'
+
+
+def fw_apply(changes):
+    """Apply [(action, port, proto), ...]. Returns a list of failure messages."""
+    failures = []
+    for action, port, proto in changes:
+        ok, msg = fw_port(action, port, proto)
+        if not ok:
+            print(f"Warning: firewall {action} failed: {msg}", flush=True)
+            failures.append(msg)
+    return failures
+
+
+def firewall_warning(failures):
+    """One sentence for the UI, or '' when every rule applied."""
+    if not failures:
+        return ''
+    return ('Firewall not updated: ' + '; '.join(failures) +
+            '. Open the port(s) by hand or check the Firewall tab.')
+
+
+def _listen_port(field, default):
+    """Port number of a listener field such as `rtmpAddress: :1935`."""
+    value = str(read_yaml_field(field, '') or '')
+    port = value.rsplit(':', 1)[-1].strip()
+    return port if port.isdigit() else default
+
+
+def rtmp_firewall_changes(enabled, encryption, rtmp_port=None, rtmps_port=None):
+    """The firewall state RTMP needs: 1935 open unless encryption is strict, 1936
+    open when encryption is optional or strict, both closed when RTMP is off.
+    Only 1935 used to be handled, so RTMPS listened behind a closed port."""
+    rtmp_port = str(rtmp_port or _listen_port('rtmpAddress', '1935'))
+    rtmps_port = str(rtmps_port or _listen_port('rtmpsAddress', '1936'))
+    plain = enabled and encryption != 'strict'
+    tls = enabled and encryption in ('optional', 'strict')
+    changes = [('allow' if plain else 'delete', rtmp_port, 'tcp'),
+               ('allow' if tls else 'delete', rtmps_port, 'tcp')]
+    # Same port in both slots: never let the close undo the open.
+    if rtmp_port == rtmps_port:
+        changes = [c for c in changes if c[0] == 'allow'] or changes[:1]
+    return changes
 
 
 def set_udp_firewall(port, allow):
@@ -14472,24 +16994,12 @@ def set_udp_firewall(port, allow):
     for the operator (the source itself is saved either way)."""
     if not port or (not allow and port in MTX_RESERVED_UDP_PORTS):
         return ''
-    try:
-        if shutil.which('ufw'):
-            rc, err = _firewall_run(['ufw', 'allow', f'{port}/udp'] if allow else ['ufw', 'delete', 'allow', f'{port}/udp'])
-        elif shutil.which('firewall-cmd'):
-            # Runtime + permanent, no --reload: a reload briefly drops outbound
-            # traffic and kills local senders (e.g. ffmpeg to a multicast group).
-            op = '--add-port' if allow else '--remove-port'
-            rc, err = _firewall_run(['firewall-cmd', f'{op}={port}/udp'])
-            if rc == 0:
-                rc, err = _firewall_run(['firewall-cmd', '--permanent', f'{op}={port}/udp'])
-        else:
-            return ''
-    except Exception as e:
-        rc, err = 1, str(e)
-    if rc == 0:
-        print(f"✓ Firewall: {'allowed' if allow else 'removed'} {port}/udp", flush=True)
+    if firewall_tool() is None:
         return ''
-    print(f"Warning: could not {'open' if allow else 'close'} {port}/udp in the firewall: {err.strip()[:200]}", flush=True)
+    ok, msg = fw_port('allow' if allow else 'delete', port, 'udp')
+    if ok:
+        return ''
+    print(f"Warning: could not {'open' if allow else 'close'} {port}/udp in the firewall: {msg}", flush=True)
     if allow:
         return f'Could not open UDP port {port} in the firewall. Allow {port}/udp by hand, or the stream will not arrive.'
     return ''
@@ -14580,6 +17090,37 @@ def rtsp_transport_line(source_url):
 # --- Netbird connectivity (box-level; underpins the KLV "Netbird" transport) -
 # Mike self-hosts Netbird, so joining needs his management URL + a setup key.
 # Joined once per box; every KLV source then reaches the aggregator over the mesh.
+# NetBird's own install script, pinned to a release tag and a SHA-256 (ops #623). On apt/dnf it
+# only adds NetBird's GPG-signed package repo and installs from it. Bump both together after
+# reading the new script; tests/test_download_pins.py checks the URL shape.
+NETBIRD_INSTALL_URL = 'https://github.com/netbirdio/netbird/releases/download/v0.82.1/install.sh'
+NETBIRD_INSTALL_SHA256 = 'fbd7c034730683ee09f82db3ae50617c9e60d54418b8b0e1ead9a79922b905b7'
+
+
+def install_netbird_agent():
+    """Download NetBird's pinned install script, verify its SHA-256, then run it as root.
+    Returns None on success or an error string."""
+    import tempfile
+    import urllib.request
+    import ssl
+    ctx = ssl.create_default_context()
+    req = urllib.request.Request(NETBIRD_INSTALL_URL, headers={'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION})
+    with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:
+        script = resp.read()
+    if sha256_hex(script) != NETBIRD_INSTALL_SHA256:
+        return ('The NetBird install script does not match the checksum this console pins, so it was '
+                'not run. Install the NetBird agent yourself, then connect again.')
+    tmp_dir = tempfile.mkdtemp(prefix='nb-install-')  # mode 0700, ours alone
+    try:
+        path = os.path.join(tmp_dir, 'install.sh')
+        with open(path, 'wb') as f:
+            f.write(script)
+        subprocess.run(['sudo', 'sh', path], capture_output=True, text=True, timeout=180)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return None
+
+
 NETBIRD_LINK_FILE = '/opt/mediamtx-webeditor/netbird_link.json'  # remembers mgmt URL (never the key)
 
 
@@ -14632,8 +17173,9 @@ def api_netbird_connect():
         return jsonify({'success': False, 'error': 'Management URL is required (https://… for self-hosted Netbird)'}), 400
     try:
         if not shutil.which('netbird'):
-            subprocess.run('curl -fsSL https://pkgs.netbird.io/install.sh | sudo sh',
-                           shell=True, capture_output=True, text=True, timeout=180)
+            nb_err = install_netbird_agent()
+            if nb_err:
+                return jsonify({'success': False, 'error': nb_err}), 500
             if not shutil.which('netbird'):
                 return jsonify({'success': False, 'error': 'Netbird agent install failed'}), 500
         up = subprocess.run(['sudo', 'netbird', 'up', '--management-url', mgmt, '--setup-key', key],
@@ -15181,6 +17723,24 @@ def api_edit_external_source():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
+# A Linux interface name is at most 15 characters. The conf file is read by a root script,
+# so nothing else (no space, quote, `;`, `$`, backtick) may ever be written into it.
+SIMULATOR_INTERFACE_RE = r'[A-Za-z0-9_][A-Za-z0-9_.:@-]{0,14}'
+
+def valid_simulator_interface(name):
+    return bool(re.fullmatch(SIMULATOR_INTERFACE_RE, str(name or '')))
+
+def update_simulator_conf_text(text, source_ip, interface):
+    """Set SOURCE_IP and INTERFACE in ku_band_simulator.conf text. Raises ValueError on a bad value."""
+    import ipaddress
+    if not valid_simulator_interface(interface):
+        raise ValueError('Invalid network interface name')
+    source_ip = str(ipaddress.ip_address(str(source_ip)))  # ValueError if it is not an IP address
+    text = re.sub(r'^SOURCE_IP=.*', lambda m: f'SOURCE_IP={source_ip}', text, flags=re.MULTILINE)
+    text = re.sub(r'^INTERFACE=.*', lambda m: f'INTERFACE={interface}', text, flags=re.MULTILINE)
+    return text
+
+
 def _get_default_network_interface():
     """Return the default route interface (e.g. ens3, eth0). Used when eth0 does not exist (common on cloud VPS)."""
     try:
@@ -15222,6 +17782,8 @@ def api_ku_band_simulator_on_for_source():
         data = request.get_json() or {}
         source_url = (data.get('sourceUrl') or '').strip()
         interface = (data.get('interface') or '').strip() or 'eth0'
+        if not valid_simulator_interface(interface):
+            return jsonify({'ok': False, 'error': 'Invalid network interface name'}), 400
         # On many VPS the default interface is ens3, ens18, etc. If eth0 doesn't exist, use default route interface.
         if interface == 'eth0':
             r = subprocess.run(['ip', 'link', 'show', 'eth0'], capture_output=True, timeout=3)
@@ -15247,8 +17809,7 @@ def api_ku_band_simulator_on_for_source():
         if not os.path.isfile(conf_path) and os.path.isfile(example_path):
             with open(example_path, 'r') as f:
                 conf_content = f.read()
-            conf_content = re.sub(r'^SOURCE_IP=.*', f'SOURCE_IP={source_ip}', conf_content, flags=re.MULTILINE)
-            conf_content = re.sub(r'^INTERFACE=.*', f'INTERFACE={interface}', conf_content, flags=re.MULTILINE)
+            conf_content = update_simulator_conf_text(conf_content, source_ip, interface)
             try:
                 with open(conf_path, 'w') as f:
                     f.write(conf_content)
@@ -15259,13 +17820,12 @@ def api_ku_band_simulator_on_for_source():
             if os.path.isfile(conf_path):
                 with open(conf_path, 'r') as f:
                     conf_content = f.read()
-                conf_content = re.sub(r'^SOURCE_IP=.*', f'SOURCE_IP={source_ip}', conf_content, flags=re.MULTILINE)
-                conf_content = re.sub(r'^INTERFACE=.*', f'INTERFACE={interface}', conf_content, flags=re.MULTILINE)
+                conf_content = update_simulator_conf_text(conf_content, source_ip, interface)
                 with open(conf_path, 'w') as f:
                     f.write(conf_content)
             else:
                 with open(conf_path, 'w') as f:
-                    f.write(f'# Auto-generated for source\nSOURCE_IP={source_ip}\nINTERFACE={interface}\n')
+                    f.write(update_simulator_conf_text('# Auto-generated for source\nSOURCE_IP=\nINTERFACE=\n', source_ip, interface))
         return _run_simulator_script('on')
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
@@ -15314,9 +17874,8 @@ SHARED_EXPIRED_HTML = '''<!DOCTYPE html>
 @app.route('/shared/<token>')
 def shared_stream_page(token):
     """Share link: exact player from infra-TAK overlay (worked there)."""
-    links = prune_expired_share_links(load_share_links())
-    save_share_links(links)
-    info = links.get(token)
+    links = load_pruned_share_links()
+    info = get_share_link(links, token)
     if not info:
         return Response(SHARED_EXPIRED_HTML, content_type='text/html', status=404)
     stream = info['stream']
@@ -15407,16 +17966,39 @@ if(whep){{dbg("trying WebRTC first");startWebRTC(start);}}else{{dbg("WebRTC not 
 </script></body></html>'''
     return Response(html, content_type='text/html')
 
+SHARE_HLS_FILE_RE = re.compile(r'^[A-Za-z0-9_.~-]+$')
+
+
+def share_hls_path_allowed(stream, subpath):
+    """True only for a file directly inside the shared stream's own HLS folder.
+
+    The proxy adds the console's own viewer credential, so this check is the only
+    thing between a share link and every other stream. A plain startswith() let a
+    link for cam1 open cam10 and cam1-private; matching `stream + '/'` fixes that,
+    and the file part must be one plain segment so it cannot be `..` or reach a
+    nested stream (a link for `live` must not open `live/drone1`). MediaMTX serves
+    HLS flat (index.m3u8, stream.m3u8, init.mp4, segments), so nothing legitimate
+    needs a deeper path.
+    """
+    if not is_valid_stream_name(stream):
+        return False
+    prefix = stream + '/'
+    if not (subpath or '').startswith(prefix):
+        return False
+    name = subpath[len(prefix):]
+    return bool(SHARE_HLS_FILE_RE.fullmatch(name)) and name not in ('.', '..')
+
+
 @app.route('/shared-hls/<token>/<path:subpath>')
 def shared_hls_proxy(token, subpath):
     """Proxy HLS for shared link: validate token then stream from MediaMTX."""
     links = load_share_links()
-    info = links.get(token)
+    info = get_share_link(links, token)
     if not info:
         return 'Link expired or revoked', 403
-    if info.get('expires') and info['expires'] < time.time():
+    if share_link_expired(info):
         return 'Link expired', 403
-    if not subpath.startswith(info['stream']):
+    if not share_hls_path_allowed(info['stream'], subpath):
         return 'Forbidden', 403
     # Serve from the '<stream>_hls' re-encode sidecar when one exists -- a raw
     # keyframe-less path never produces a manifest, so this route would 502.
@@ -15552,10 +18134,10 @@ def whep_shared(token):
     died as an opaque network error. Both are kept so a console updated ahead
     of its proxy config keeps working."""
     links = prune_expired_share_links(load_share_links())
-    info = links.get(token)
+    info = get_share_link(links, token)
     if not info:
         return Response('Link expired or revoked', status=403, content_type='text/plain')
-    if info.get('expires') and info['expires'] < time.time():
+    if share_link_expired(info):
         return Response('Link expired', status=403, content_type='text/plain')
     answer, err = whep_negotiate(info['stream'], request.get_data(as_text=True))
     if err:
@@ -15594,13 +18176,14 @@ def api_playback_mode_set():
 @app.route('/api/share-links')
 @login_required
 def api_share_links_list():
-    """List share links (admin and viewer)."""
-    if session.get('role') not in ('admin', 'viewer'):
+    """List share links (admin only: the list carries every link's token)."""
+    if session.get('role') != 'admin':
         return jsonify({'error': 'Unauthorized'}), 403
-    links = prune_expired_share_links(load_share_links())
-    save_share_links(links)
+    links = load_pruned_share_links()
     result = []
     for tok, info in links.items():
+        if get_share_link(links, tok) is None:
+            continue  # not a link (a newer version may keep other data in this file): skip it, leave it in the file
         result.append({
             'token': tok,
             'stream': info.get('stream', ''),
@@ -15620,9 +18203,20 @@ def api_share_links_generate():
     try:
         data = request.get_json() or {}
         stream = (data.get('stream') or '').strip()
-        ttl = data.get('ttl', 0)
         if not stream:
             return jsonify({'error': 'Stream name required'}), 400
+        if not is_valid_stream_name(stream):
+            return jsonify({'error': 'Invalid stream name'}), 400
+        try:
+            ttl = int(data.get('ttl') or 0)
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({'error': 'Invalid lifetime'}), 400
+        if ttl < 0:
+            return jsonify({'error': 'Invalid lifetime'}), 400
+        if session.get('role') != 'admin':
+            # Only an admin makes a link that never ends. A viewer's link lasts at most
+            # SHARE_LINK_VIEWER_MAX_SECONDS and 4 hours when no lifetime is given.
+            ttl = SHARE_LINK_VIEWER_DEFAULT_SECONDS if ttl == 0 else min(ttl, SHARE_LINK_VIEWER_MAX_SECONDS)
         token = secrets.token_urlsafe(24)
         now = time.time()
         expires = now + int(ttl) if ttl else None
@@ -15635,6 +18229,7 @@ def api_share_links_generate():
             'created_by': session.get('username', 'admin'),
             'expires': expires,
             'ttl_label': ttl_label,
+            'limits_version': SHARE_LINKS_LIMITS_VERSION,  # made by a version with the limits: the 24 hour cap never touches it (ops #1323)
         }
         save_share_links(links)
         # Caddy terminates TLS and proxies to us over plain HTTP on loopback, so
@@ -15862,13 +18457,8 @@ def get_dashboard_metrics():
                         path_name = path.get('name', '')
                         if path_name.startswith('live/'):
                             stream_name = path_name[5:]  # Remove 'live/' prefix
-                            readers_data = path.get('readers', [])
-                            if isinstance(readers_data, list):
-                                # Subtract 1 for internal FFmpeg reader
-                                live_readers = max(0, len(readers_data) - 1)
-                                live_paths[stream_name] = live_readers
-                            else:
-                                live_paths[stream_name] = max(0, (readers_data or 0) - 1)
+                            # Subtract 1 for internal FFmpeg reader (readerCount on 1.22.0+, ops #1648)
+                            live_paths[stream_name] = max(0, path_reader_count(path) - 1)
                     
                     # Process main paths and add live/ viewers
                     all_names = {p.get('name', '') for p in paths_data['items']}
@@ -15890,13 +18480,8 @@ def get_dashboard_metrics():
                             # Count streams that are ready (have active source)
                             if path.get('ready', False):
                                 active_streams += 1
-                                readers_data = path.get('readers', [])
-                                # readers can be a list (count length) or int (use directly)
-                                if isinstance(readers_data, list):
-                                    readers = len(readers_data)
-                                else:
-                                    readers = readers_data or 0
-                                
+                                readers = path_reader_count(path)
+
                                 # Add live/ viewers (minus FFmpeg)
                                 if path_name in live_paths:
                                     readers += live_paths[path_name]
@@ -16026,6 +18611,112 @@ def serve_vendored_hls_js():
     resp.headers['Cache-Control'] = 'public, max-age=86400'
     return resp
 
+# --- Startup auto-patches of mediamtx.yml (ops #1316) -----------------------------------
+# These run on every editor start, so they must touch only what WE wrote in an older version.
+# One that matched on a bare key (runOnReadyRestart: true) deleted the operator's own setting at
+# every restart, and one that added a key with no version check broke older MediaMTX binaries.
+LEGACY_LIVE_PATH_KEY = '~^live/(.+)$'
+LEGACY_LIVE_COMMAND = 'ffmpeg -i rtsp://localhost:8554/live/$G1'   # what our old installers wrote
+LEGACY_LIVE_FRAGMENT = 'rtsp://localhost:8554/$G1'                 # its second line, left behind by a bad removal
+RTSP_DEMUX_MIN_VERSION = (1, 17, 0)   # upstream mediamtx.yml first lists rtspDemuxMpegts at v1.17.0
+
+
+def parse_mtx_version(text):
+    """(major, minor, patch) from `mediamtx --version` output such as 'v1.16.1', or None."""
+    m = re.search(r'v?(\d+)\.(\d+)\.(\d+)', text or '')
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def mtx_binary_version(path=None):
+    """Version of the MediaMTX binary at `path` (the installed one by default) as a tuple, or None
+    when it cannot be run or says nothing we can read."""
+    try:
+        r = subprocess.run([path or MEDIAMTX_BINARY, '--version'], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return None
+        return (parse_mtx_version(r.stdout) if isinstance(r.stdout, str) else None) \
+            or (parse_mtx_version(r.stderr) if isinstance(r.stderr, str) else None)
+    except Exception:
+        return None
+
+
+def strip_legacy_live_path(text):
+    """Remove our own old FFmpeg re-publish default from a mediamtx.yml text. Returns (text, changed).
+
+    Removed: the `~^live/(.+)$` path block, but only when it still holds the command our old
+    installers wrote, and the loose lines an older bad removal left behind (the second line of that
+    command, and a `runOnReadyRestart: true` right beside it). Not removed: a `runOnReadyRestart:
+    true` anywhere else, or a `~^live/(.+)$` path the operator wrote or changed."""
+    lines = text.splitlines(keepends=True)
+    changed = False
+
+    start = next((i for i, l in enumerate(lines)
+                  if LEGACY_LIVE_PATH_KEY in l and not l.lstrip().startswith('#')), None)
+    if start is not None:
+        base_indent = len(lines[start]) - len(lines[start].lstrip())
+        end = len(lines)
+        for i in range(start + 1, len(lines)):
+            if lines[i].strip() and (len(lines[i]) - len(lines[i].lstrip())) <= base_indent:
+                end = i
+                break
+        while end > start and end < len(lines) and lines[end - 1].strip() == '':
+            end -= 1
+        if LEGACY_LIVE_COMMAND in ''.join(lines[start:end]):
+            del lines[start:end]
+            changed = True
+
+    orphans = {i for i, l in enumerate(lines) if l.strip() == LEGACY_LIVE_FRAGMENT}
+    if orphans:
+        nonblank = [i for i, l in enumerate(lines) if l.strip()]
+        pos = {i: n for n, i in enumerate(nonblank)}
+        drop = set(orphans)
+        for i in nonblank:
+            if lines[i].strip() == 'runOnReadyRestart: true':
+                beside = {nonblank[pos[i] - 1] if pos[i] > 0 else None,
+                          nonblank[pos[i] + 1] if pos[i] + 1 < len(nonblank) else None}
+                if beside & orphans:
+                    drop.add(i)
+        lines = [l for i, l in enumerate(lines) if i not in drop]
+        changed = True
+    return ''.join(lines), changed
+
+
+def patch_legacy_live_path(config_file=None):
+    config_file = config_file or CONFIG_FILE
+    with open(config_file, 'r') as f:
+        text = f.read()
+    new_text, changed = strip_legacy_live_path(text)
+    if changed:
+        backup_config_file('removing the legacy FFmpeg live/ path')
+        with open(config_file, 'w') as f:
+            f.write(new_text)
+        print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
+
+
+def add_rtsp_demux_default(text, version):
+    """mediamtx.yml text with `rtspDemuxMpegts: true` under pathDefaults, when `version` (a tuple)
+    is a MediaMTX that knows the key and the config does not mention it. Else the text as it is."""
+    if 'rtspDemuxMpegts' in text or version is None or version < RTSP_DEMUX_MIN_VERSION:
+        return text
+    if 'pathDefaults:' in text:
+        return text.replace('pathDefaults:', 'pathDefaults:\n  rtspDemuxMpegts: true', 1)
+    if 'paths:' in text:
+        return text.replace('paths:', 'pathDefaults:\n  rtspDemuxMpegts: true\n\npaths:', 1)
+    return text
+
+
+def patch_rtsp_demux_default(config_file=None, version=None):
+    config_file = config_file or CONFIG_FILE
+    with open(config_file, 'r') as f:
+        text = f.read()
+    new_text = add_rtsp_demux_default(text, version or mtx_binary_version())
+    if new_text != text:
+        backup_config_file('the rtspDemuxMpegts auto-patch')
+        with open(config_file, 'w') as f:
+            f.write(new_text)
+        print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
+
+
 from mediamtx_ldap_overlay import apply_ldap_overlay
 apply_ldap_overlay(app)
 
@@ -16035,6 +18726,14 @@ if __name__ == '__main__':
         print(f"Error: MediaMTX configuration file not found at {CONFIG_FILE}")
         print("Please install MediaMTX first using the installation script.")
         exit(1)
+
+    # An upgrade that was killed while MediaMTX was stopped: start it again before anything else (ops #1316)
+    try:
+        _recovered = recover_interrupted_upgrade()
+        if _recovered:
+            print(f"✓ Recovered: {_recovered}", flush=True)
+    except Exception as e:
+        print(f"Warning: could not check for an interrupted upgrade: {e}", flush=True)
     
     # Auto-patch: Ensure IPv6 loopback (::1) is in the localhost API user
     # Without this, the web editor's API calls fail auth on systems that connect via IPv6
@@ -16053,74 +18752,18 @@ if __name__ == '__main__':
     except Exception as e:
         print(f"Warning: Could not auto-patch IPv6 loopback: {e}")
 
-    # Auto-patch: Remove legacy FFmpeg /live re-publish path and any leftover
-    # fragments from earlier incomplete removals.
+    # Auto-patch: remove our own old FFmpeg /live re-publish default and its leftovers (ops #1316:
+    # only that exact default; a path the operator wrote is left alone).
     try:
-        with open(CONFIG_FILE, 'r') as f:
-            lines = f.readlines()
-        changed = False
-
-        # Pass 1: Remove the full ~^live/(.+)$ block using indentation
-        ffmpeg_start = None
-        base_indent = 0
-        removed = False
-        for i, line in enumerate(lines):
-            if '~^live/(.+)$' in line:
-                ffmpeg_start = i
-                base_indent = len(line) - len(line.lstrip())
-                continue
-            if ffmpeg_start is not None and i > ffmpeg_start:
-                stripped = line.strip()
-                if stripped == '':
-                    continue
-                cur_indent = len(line) - len(line.lstrip())
-                if cur_indent <= base_indent:
-                    end = i
-                    while end > ffmpeg_start and lines[end - 1].strip() == '':
-                        end -= 1
-                    del lines[ffmpeg_start:end]
-                    changed = True
-                    removed = True
-                    break
-        # Block at end of file: no following line at base indent, so the
-        # loop above never fires — delete through EOF.
-        if ffmpeg_start is not None and not removed:
-            del lines[ffmpeg_start:]
-            changed = True
-
-        # Pass 2: Clean up orphaned fragments from previous bad removals
-        cleaned = []
-        for line in lines:
-            s = line.strip()
-            if s == 'rtsp://localhost:8554/$G1' or s == 'runOnReadyRestart: true':
-                changed = True
-                continue
-            cleaned.append(line)
-        lines = cleaned
-
-        if changed:
-            backup_config_file('removing the legacy FFmpeg live/ path')
-            with open(CONFIG_FILE, 'w') as f:
-                f.writelines(lines)
-            print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
+        patch_legacy_live_path()
     except Exception as e:
         print(f"Warning: Could not remove legacy FFmpeg path: {e}")
 
-    # Auto-patch: Ensure rtspDemuxMpegts is enabled under pathDefaults
-    # Without this, RTSP sources wrapping H264 in MPEG-TS (TAKICU, drones, ISR)
-    # show as "1 track (MPEG-TS)" and HLS playback fails.
+    # Auto-patch: enable rtspDemuxMpegts under pathDefaults, on MediaMTX versions that have the
+    # key (v1.17.0 and later). Without it, RTSP sources wrapping H264 in MPEG-TS show as
+    # "1 track (MPEG-TS)" and HLS playback fails.
     try:
-        with open(CONFIG_FILE, 'r') as f:
-            content = f.read()
-        if 'rtspDemuxMpegts' not in content:
-            if 'pathDefaults:' in content:
-                content = content.replace('pathDefaults:', 'pathDefaults:\n  rtspDemuxMpegts: true', 1)
-            elif 'paths:' in content:
-                content = content.replace('paths:', 'pathDefaults:\n  rtspDemuxMpegts: true\n\npaths:', 1)
-            backup_config_file('the rtspDemuxMpegts auto-patch')
-            with open(CONFIG_FILE, 'w') as f:
-                f.write(content)
-            print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
+        patch_rtsp_demux_default()
     except Exception as e:
         print(f"Warning: Could not add rtspDemuxMpegts: {e}")
 
@@ -16135,10 +18778,16 @@ if __name__ == '__main__':
     print(f"Configuration file: {CONFIG_FILE}")
     print(f"Backup directory: {BACKUP_DIR}")
     print("")
-    print("Starting web server on http://0.0.0.0:5000")
-    print("Access from browser: http://<server-ip>:5000")
+    print(f"Settings file: {SETTINGS_FILE}" + ("" if os.path.exists(SETTINGS_FILE) else " (not found, defaults used)"))
     print("")
     print("Press Ctrl+C to stop")
     print("="*50)
     
+    try:
+        _capped = cap_never_ending_share_links()  # ops #1272: old links that never end now end in 24 hours (prints its own line when it cannot run)
+        if _capped:
+            print(f"✓ Share links that never ended now end in 24 hours: {_capped}")
+    except Exception as e:
+        print(f"Warning: Could not cap old share links: {e}")
+
     app.run(host='127.0.0.1', port=int(os.environ.get('PORT', 5100)), debug=False)
